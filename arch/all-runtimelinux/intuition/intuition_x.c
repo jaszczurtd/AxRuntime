@@ -6,6 +6,9 @@
 #include <proto/intuition.h>
 #include <proto/graphics.h>
 #include <proto/layers.h>
+#include <proto/dos.h>
+#include <proto/workbench.h>
+#include <dos/dostags.h>
 
 #include <intuition/intuition.h>
 
@@ -17,6 +20,8 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
+#include <string.h>
+#include <unistd.h>
 #include "../../arch/all-runtime/hidd/x11/x11_intui_bridge.h"
 #define X11_TYPES_H
 #include "../../arch/all-hosted/hidd/x11/x11.h"
@@ -38,15 +43,28 @@ enum
     ATOM__NET_WM_WINDOW_TYPE_DESKTOP,
     ATOM__NET_WM_WINDOW_TYPE_NORMAL,
     ATOM__NET_WM_WINDOW_TYPE_DOCK,
+    ATOM__NET_WM_STATE,
+    ATOM__NET_WM_STATE_SKIP_TASKBAR,
+    ATOM__NET_WM_STATE_SKIP_PAGER,
+    ATOM__NET_WM_NAME,
+    ATOM_UTF8_STRING,
 
     ATOM__MOTIF_WM_HINTS,
 
     ATOM__IWM_SCREEN_TITLE,
 
+    ATOM_XdndAware,
+
+    ATOM__AXRT_WINDOW,
+
+    ATOM__NET_SUPPORTED,
+    ATOM__NET_WM_MOVERESIZE,
+
     ATOM_LAST
 };
 
 #define GRAVITY_NORTHWEST   (1 << 0)
+#define GRAVITY_STATIC      10
 #define VALID_X             (1 << 8)
 #define VALID_Y             (1 << 9)
 #define VALID_WIDTH         (1 << 10)
@@ -55,12 +73,94 @@ enum
 
 #define likely(x)           __builtin_expect(!!(x), 1)
 
+/* _MOTIF_WM_HINTS (Motif MwmUtil.h) */
+#define MWM_HINTS_FUNCTIONS     (1L << 0)
+#define MWM_HINTS_DECORATIONS   (1L << 1)
+#define MWM_FUNC_RESIZE         (1L << 1)
+#define MWM_FUNC_MOVE           (1L << 2)
+#define MWM_FUNC_MINIMIZE       (1L << 3)
+#define MWM_FUNC_MAXIMIZE       (1L << 4)
+#define MWM_FUNC_CLOSE          (1L << 5)
+#define MWM_DECOR_BORDER        (1L << 1)
+#define MWM_DECOR_RESIZEH       (1L << 2)
+#define MWM_DECOR_TITLE         (1L << 3)
+#define MWM_DECOR_MENU          (1L << 4)
+#define MWM_DECOR_MINIMIZE      (1L << 5)
+#define MWM_DECOR_MAXIMIZE      (1L << 6)
+
 static Atom atoms[ATOM_LAST];
 static Display *sendeventxd;
+
+/* glibc: base name of the program's executable */
+extern char *program_invocation_short_name;
 
 static BOOL WSL_workaround = FALSE;
 
 VOID int_activatewindowcall(struct Window *window, struct IntuitionBase *IntuitionBase);
+
+/* Files dropped by another X11 program, on their way to the window's
+   application (see HandleFromX11()) */
+struct XDropDelivery
+{
+    struct IntuitionBase *ibase;
+    struct Window        *window;
+    struct XDropFiles    *files;
+    WORD                 x, y;
+};
+
+/*
+ * Hands dropped files to the application like Workbench hands it dropped
+ * icons: an AppMessage to the window, if the window is an AppWindow.
+ * SendAppWindowMessage() waits for the application's reply, so it runs in a
+ * process of its own, not in input.device. The window is only compared with
+ * the AppWindows, so it may have closed meanwhile.
+ */
+static void XDropDeliver(void)
+{
+    struct XDropDelivery *d = FindTask(NULL)->tc_UserData;
+    struct DosLibrary *DOSBase = GetPrivIBase(d->ibase)->DOSBase;
+    struct Library *WorkbenchBase;
+    struct DateStamp ds;
+
+    if ((WorkbenchBase = OpenLibrary("workbench.library", 0)))
+    {
+        /* The time of the drop as CurrentTime() gives it (X11 headers
+           take that name for a constant) */
+        DateStamp(&ds);
+        SendAppWindowMessage(d->window, d->files->Count, d->files->Files, 0, d->x, d->y,
+                (ds.ds_Days * 1440 + ds.ds_Minute) * 60 + ds.ds_Tick / TICKS_PER_SECOND,
+                (ds.ds_Tick % TICKS_PER_SECOND) * (1000000 / TICKS_PER_SECOND));
+        CloseLibrary(WorkbenchBase);
+    }
+
+    FreeVec(d->files);
+    FreeVec(d);
+}
+
+static VOID StartDropDelivery(struct Window *win, struct FromX11Msg *msg, struct IntuitionBase *IntuitionBase)
+{
+    struct DosLibrary *DOSBase = GetPrivIBase(IntuitionBase)->DOSBase;
+    struct XDropDelivery *d;
+
+    if (!DOSBase)
+        GetPrivIBase(IntuitionBase)->DOSBase = DOSBase = (struct DosLibrary *)TaggedOpenLibrary(TAGGEDOPEN_DOS);
+
+    if (DOSBase && (d = AllocVec(sizeof(struct XDropDelivery), MEMF_ANY)))
+    {
+        d->ibase = IntuitionBase;
+        d->window = win;
+        d->files = msg->Data;
+        d->x = msg->LeftEdge - win->LeftEdge - win->WScreen->LeftEdge;
+        d->y = msg->TopEdge - win->TopEdge - win->WScreen->TopEdge;
+
+        if (CreateNewProcTags(NP_Entry, (IPTR)XDropDeliver, NP_Name, (IPTR)"Intuition drop", NP_UserData, (IPTR)d,
+                TAG_DONE))
+            return;
+        FreeVec(d);
+    }
+
+    FreeVec(msg->Data);
+}
 
 static struct Window *FindWindow(struct IntuitionBase *IntuitionBase, Window xwindow)
 {
@@ -138,6 +238,12 @@ VOID HandleFromX11(struct IntuitionBase *IntuitionBase)
                     /* Only move */
                     DoMoveSizeWindow(win, (WORD)dest_x, (WORD)dest_y, win->Width, win->Height, FALSE, IntuitionBase);
                 }
+                else if (dest_x != win->LeftEdge || dest_y != win->TopEdge)
+                {
+                    /* The window manager moved and resized the window at once:
+                       maximised (from its frame, a key or the panel), or back */
+                    DoMoveSizeWindow(win, (WORD)dest_x, (WORD)dest_y, msg->Width, msg->Height, TRUE, IntuitionBase);
+                }
                 else
                 {
                     /* Only re-size */
@@ -146,8 +252,21 @@ VOID HandleFromX11(struct IntuitionBase *IntuitionBase)
             }
             break;
         }
+        case(FROMX11_DROP):
+        {
+            if (win)
+                StartDropDelivery(win, msg, IntuitionBase);
+            else
+                FreeVec(msg->Data);
+            break;
+        }
         case(FROMX11_CLOSEWINDOW):
         {
+            /* A window in the frame of the window manager closes from there
+               only when it asked for a close gadget (the frame offers no close
+               button then, but the window manager may still ask) */
+            if (win && IW(win)->HostDecoration && !(IW(win)->HostFlags & WFLG_CLOSEGADGET))
+                win = NULL;
             if (win) ih_fire_intuimessage(win,
                                  IDCMP_CLOSEWINDOW,
                                  0,
@@ -221,6 +340,28 @@ VOID HandleFromX11(struct IntuitionBase *IntuitionBase)
     }
 }
 
+static APTR old_WhichLayer;
+static struct IntuitionBase *whichlayer_ibase;
+static struct Layer *WhichLayerAt_X11(struct Screen *scr, LONG x, LONG y, struct IntuitionBase *IntuitionBase);
+
+/*
+ * Every window here has its own Layer_Info (and X window), so the generic
+ * WhichLayer() finds nothing on a screen's LayerInfo. For a screen, ask the X
+ * server which window is at that point instead; other Layer_Infos (the ones
+ * inside windows) keep the original function. Installed with SetFunction().
+ */
+static struct Layer *axrt_WhichLayer(struct Layer_Info *li, LONG x, LONG y, struct Library *LayersBase)
+{
+    struct IntuitionBase *IntuitionBase = whichlayer_ibase;
+    struct Screen *scr;
+
+    for (scr = IntuitionBase->FirstScreen; scr; scr = scr->NextScreen)
+        if (&scr->LayerInfo == li)
+            return WhichLayerAt_X11(scr, x, y, IntuitionBase);
+
+    return ((struct Layer *(*)(struct Layer_Info *, LONG, LONG, struct Library *))old_WhichLayer)(li, x, y, LayersBase);
+}
+
 VOID StartupIntuitionX(struct IntuitionBase *IntuitionBase)
 {
     struct Task *x11task = NULL;
@@ -255,16 +396,35 @@ VOID StartupIntuitionX(struct IntuitionBase *IntuitionBase)
     atoms[ATOM__NET_WM_WINDOW_TYPE_DESKTOP] = XInternAtom(xd, "_NET_WM_WINDOW_TYPE_DESKTOP",    True);
     atoms[ATOM__NET_WM_WINDOW_TYPE_NORMAL]  = XInternAtom(xd, "_NET_WM_WINDOW_TYPE_NORMAL",     True);
     atoms[ATOM__NET_WM_WINDOW_TYPE_DOCK]    = XInternAtom(xd, "_NET_WM_WINDOW_TYPE_DOCK",       True);
+    /* Created when missing: a window manager started after the program
+       still finds the titles and states */
+    atoms[ATOM__NET_WM_STATE]               = XInternAtom(xd, "_NET_WM_STATE",                  False);
+    atoms[ATOM__NET_WM_STATE_SKIP_TASKBAR]  = XInternAtom(xd, "_NET_WM_STATE_SKIP_TASKBAR",     False);
+    atoms[ATOM__NET_WM_STATE_SKIP_PAGER]    = XInternAtom(xd, "_NET_WM_STATE_SKIP_PAGER",       False);
+    atoms[ATOM__NET_WM_NAME]                = XInternAtom(xd, "_NET_WM_NAME",                   False);
+    atoms[ATOM_UTF8_STRING]                 = XInternAtom(xd, "UTF8_STRING",                    False);
 
     atoms[ATOM__MOTIF_WM_HINTS]             = XInternAtom(xd, "_MOTIF_WM_HINTS",                True);
 
     atoms[ATOM__IWM_SCREEN_TITLE]           = XInternAtom(xd, "_IWM_SCREEN_TITLE",              True);
+
+    atoms[ATOM_XdndAware]                   = XInternAtom(xd, "XdndAware",                      False);
+
+    atoms[ATOM__AXRT_WINDOW]                = XInternAtom(xd, "_AXRT_WINDOW",                   False);
+
+    atoms[ATOM__NET_SUPPORTED]              = XInternAtom(xd, "_NET_SUPPORTED",                 True);
+    atoms[ATOM__NET_WM_MOVERESIZE]          = XInternAtom(xd, "_NET_WM_MOVERESIZE",             True);
 
     if ((atoms[ATOM__NET_CLOSE_WINDOW] == None) && (atoms[ATOM__NET_MOVERESIZE_WINDOW] == None))
     {
         WSL_workaround = TRUE;
         bug("<<INFO>>: WSL workaround enabled in Intuition\n");
     }
+
+    /* Screen-wide WhichLayer() through the X server (WhichLayer is LVO 22) */
+    whichlayer_ibase = IntuitionBase;
+    old_WhichLayer = SetFunction((struct Library *)GetPrivIBase(IntuitionBase)->LayersBase,
+                                 -22 * LIB_VECTSIZE, (APTR)axrt_WhichLayer);
 }
 
 
@@ -277,11 +437,45 @@ static VOID sendxevent(XEvent *event, struct IntuitionBase *IntuitionBase)
     XFlush(xd);
 }
 
+/*
+ * Whether the window manager has to be asked to close, move or resize a
+ * window. An EWMH window manager names its check window in
+ * _NET_SUPPORTING_WM_CHECK of the root window; without one nobody answers
+ * the _NET_* requests, so they would be lost. The _NET_* atoms alone tell
+ * nothing: any client may create them (xdotool, a window manager that has
+ * quit). Asked each time, as a window manager may start or stop while the
+ * program runs.
+ */
+static BOOL askwm(void)
+{
+    Display *xd = sendeventxd;
+    Atom check, type = None;
+    int format = 0;
+    unsigned long count = 0, extra = 0;
+    unsigned char *data = NULL;
+    BOOL running = FALSE;
+
+    if (WSL_workaround)
+        return FALSE;
+
+    check = XInternAtom(xd, "_NET_SUPPORTING_WM_CHECK", True);
+    if (check != None &&
+        XGetWindowProperty(xd, RootWindow(xd, DefaultScreen(xd)), check, 0, 1, False, XA_WINDOW,
+                           &type, &format, &count, &extra, &data) == Success)
+    {
+        running = (type == XA_WINDOW && format == 32 && count == 1);
+        if (data)
+            XFree(data);
+    }
+
+    return running;
+}
+
 VOID SendToWM_Close(struct Window *win, struct IntuitionBase *IntuitionBase)
 {
     Window w = IW(win)->XWindow;
 
-    if (likely(WSL_workaround == FALSE))
+    if (likely(askwm()))
     {
         XEvent event;
 
@@ -311,6 +505,70 @@ VOID SendToWM_Close(struct Window *win, struct IntuitionBase *IntuitionBase)
         XSendEvent(xd, w, False, NoEventMask, &event);
         XFlush(xd);
     }
+}
+
+/* Does the window manager list this atom in _NET_SUPPORTED of the root? */
+static BOOL wm_supports(Atom atom)
+{
+    Display *xd = sendeventxd;
+    Atom type = None, *list = NULL;
+    int format = 0;
+    unsigned long count = 0, extra = 0, i;
+    BOOL found = FALSE;
+
+    if (atom == None || atoms[ATOM__NET_SUPPORTED] == None)
+        return FALSE;
+    if (XGetWindowProperty(xd, RootWindow(xd, DefaultScreen(xd)), atoms[ATOM__NET_SUPPORTED], 0, 4096, False, XA_ATOM,
+                           &type, &format, &count, &extra, (unsigned char **)&list) == Success && list)
+    {
+        if (type == XA_ATOM && format == 32)
+            for (i = 0; i < count && !found; i++)
+                found = (list[i] == atom);
+        XFree(list);
+    }
+    return found;
+}
+
+/*
+ * Hands an interactive move or resize of a window in the frame of Intuition
+ * to the window manager (_NET_WM_MOVERESIZE): the window then moves and
+ * resizes with its contents, as the windows of the desktop do, and no
+ * outline is drawn on the root window (which a compositor would leave on
+ * the screen). Only when a window manager runs and supports it and the left
+ * button is still down (a quick click stays a click). The automatic grab of
+ * the button press is given up first, on the display that got the press
+ * (the one of the x11 HIDD). direction: 8 move, 4 bottom right corner.
+ * TRUE when the window manager was asked.
+ */
+BOOL SendToWM_MoveResizeDrag(struct Window *win, LONG direction, struct IntuitionBase *IntuitionBase)
+{
+    Display *xd = ((struct intuixchng *)GetPrivIBase(IntuitionBase)->intuixchng)->xdisplay;
+    Window w = IW(win)->XWindow, root, child;
+    int rx, ry, wx, wy;
+    unsigned int mask = 0;
+    XEvent event;
+
+    if (!w || !askwm() || !wm_supports(atoms[ATOM__NET_WM_MOVERESIZE]))
+        return FALSE;
+    if (!XQueryPointer(xd, w, &root, &child, &rx, &ry, &wx, &wy, &mask) || !(mask & Button1Mask))
+        return FALSE;
+
+    XUngrabPointer(xd, CurrentTime);
+    XSync(xd, False);
+
+    memset(&event, 0, sizeof(event));
+    event.xclient.type = ClientMessage;
+    event.xclient.window = w;
+    event.xclient.message_type = atoms[ATOM__NET_WM_MOVERESIZE];
+    event.xclient.format = 32;
+    event.xclient.data.l[0] = rx;
+    event.xclient.data.l[1] = ry;
+    event.xclient.data.l[2] = direction;
+    event.xclient.data.l[3] = Button1;
+    event.xclient.data.l[4] = 1; /* a normal application */
+
+    sendxevent(&event, IntuitionBase);
+    return TRUE;
 }
 
 VOID SendToWM_Activate(struct Window *win, struct IntuitionBase *IntuitionBase)
@@ -362,7 +620,7 @@ VOID SendToWM_Move(struct Window *win, WORD new_left, WORD new_top, struct Intui
 {
     Window w = IW(win)->XWindow;
 
-    if (likely(WSL_workaround == FALSE))
+    if (likely(askwm()))
     {
         XEvent event;
 
@@ -371,7 +629,10 @@ VOID SendToWM_Move(struct Window *win, WORD new_left, WORD new_top, struct Intui
         event.xclient.window = w;
         event.xclient.message_type = atoms[ATOM__NET_MOVERESIZE_WINDOW];
         event.xclient.format = 32;
-        event.xclient.data.l[0] = CLIENT_PAGER | VALID_Y | VALID_X | GRAVITY_NORTHWEST;
+        /* A window in the frame of the window manager gives the place of
+           the window itself, not of the frame (static gravity) */
+        event.xclient.data.l[0] = CLIENT_PAGER | VALID_Y | VALID_X |
+            (IW(win)->HostDecoration ? GRAVITY_STATIC : GRAVITY_NORTHWEST);
         event.xclient.data.l[1] = new_left;
         event.xclient.data.l[2] = new_top;
 
@@ -390,7 +651,7 @@ VOID SendToWM_Resize(struct Window *win, WORD new_width, WORD new_height, struct
 {
     Window w = IW(win)->XWindow;
 
-    if (likely(WSL_workaround == FALSE))
+    if (likely(askwm()))
     {
         XEvent event;
 
@@ -399,7 +660,8 @@ VOID SendToWM_Resize(struct Window *win, WORD new_width, WORD new_height, struct
         event.xclient.window = w;
         event.xclient.message_type = atoms[ATOM__NET_MOVERESIZE_WINDOW];
         event.xclient.format = 32;
-        event.xclient.data.l[0] = CLIENT_PAGER | VALID_WIDTH | VALID_HEIGHT | GRAVITY_NORTHWEST;
+        event.xclient.data.l[0] = CLIENT_PAGER | VALID_WIDTH | VALID_HEIGHT |
+            (IW(win)->HostDecoration ? GRAVITY_STATIC : GRAVITY_NORTHWEST);
         event.xclient.data.l[1] = 0;
         event.xclient.data.l[2] = 0;
         event.xclient.data.l[3] = new_width;
@@ -472,6 +734,61 @@ static struct Layer *int_searchchildren(Window w, struct IntuitionBase *Intuitio
 
     XFree(children);
     return l;
+}
+
+static struct Layer *int_searchscreen(struct Screen *scr, Window w)
+{
+    struct Window *win;
+
+    for (win = scr->FirstWindow; win; win = win->NextWindow)
+        if (((struct IntWindow *)win)->XWindow == w)
+            return win->WLayer;
+
+    return NULL;
+}
+
+static struct Layer *int_searchscreenchildren(struct Screen *scr, Display *xd, Window w)
+{
+    struct Layer *l = NULL;
+    Window root, parent, *children = NULL;
+    unsigned int count = 0;
+    int i;
+
+    if (!XQueryTree(xd, w, &root, &parent, &children, &count))
+        return NULL;
+
+    for (i = (int)count - 1; i >= 0 && !l; i--)
+    {
+        l = int_searchscreen(scr, children[i]);
+        if (!l)
+            l = int_searchscreenchildren(scr, xd, children[i]);
+    }
+
+    if (children)
+        XFree(children);
+    return l;
+}
+
+/* Layer of the topmost window of this screen at screen position x, y */
+static struct Layer *WhichLayerAt_X11(struct Screen *scr, LONG x, LONG y, struct IntuitionBase *IntuitionBase)
+{
+    struct Layer *l;
+    Display *xd;
+    Window root, child = 0;
+    int dx, dy;
+
+    xd = ((struct intuixchng *)GetPrivIBase(IntuitionBase)->intuixchng)->xdisplay;
+    root = RootWindow(xd, DefaultScreen(xd));
+
+    /* The topmost child of the root at that point: a WM frame, or the window
+       itself when it has no frame */
+    if (!XTranslateCoordinates(xd, root, root, x + scr->LeftEdge, y + scr->TopEdge, &dx, &dy, &child) || !child)
+        return NULL;
+
+    if ((l = int_searchscreen(scr, child)))
+        return l;
+
+    return int_searchscreenchildren(scr, xd, child);
 }
 
 struct Layer *WhichLayer_X11(struct Layer_Info *li, LONG x, LONG y, struct IntuitionBase *IntuitionBase)
@@ -589,6 +906,48 @@ VOID OpenScreenBarXWindow(struct BitMap *screenBitmap, struct BitMap **barBitMap
     int_completewindowopening(xw, screenBitmap, width, height, barBitMap, layerInfo, IntuitionBase);
 }
 
+/* Window title for the window manager and the panel: WM_NAME as a STRING
+   (ISO 8859-1, the charset of Intuition titles) and _NET_WM_NAME with the
+   same text in UTF-8, which EWMH panels read first. No title removes both. */
+static VOID storewindowtitle(Display *xd, Window xw, CONST_STRPTR title)
+{
+    unsigned char utf8[512];
+    int n = 0;
+
+    if (!title)
+    {
+        XDeleteProperty(xd, xw, XA_WM_NAME);
+        XDeleteProperty(xd, xw, atoms[ATOM__NET_WM_NAME]);
+        return;
+    }
+
+    XStoreName(xd, xw, (const char *)title);
+    for (; *title && n + 2 <= (int)sizeof(utf8); title++)
+    {
+        UBYTE c = *title;
+
+        if (c < 0x80)
+            utf8[n++] = c;
+        else
+        {
+            utf8[n++] = 0xC0 | (c >> 6);
+            utf8[n++] = 0x80 | (c & 0x3F);
+        }
+    }
+    XChangeProperty(xd, xw, atoms[ATOM__NET_WM_NAME], atoms[ATOM_UTF8_STRING], 8, PropModeReplace, utf8, n);
+}
+
+VOID SetXWindowTitle(struct Window *win, struct IntuitionBase *IntuitionBase)
+{
+    Window xw = IW(win)->XWindow;
+
+    if (xw)
+    {
+        storewindowtitle(sendeventxd, xw, win->Title);
+        XFlush(sendeventxd);
+    }
+}
+
 VOID SendToWM_SetScreenBarTitle(struct Window *win, struct IntuitionBase *IntuitionBase)
 {
     if (atoms[ATOM__IWM_SCREEN_TITLE] != None)
@@ -601,8 +960,19 @@ VOID SendToWM_SetScreenBarTitle(struct Window *win, struct IntuitionBase *Intuit
     }
 }
 
-VOID OpenXWindow(struct Window *win, struct BitMap **windowBitMap, struct Layer_Info **layerInfo,
-        struct IntuitionBase *IntuitionBase, struct GfxBase *GfxBase, struct LayersBase * LayersBase)
+/* A window the user moves by a drag gadget of its own, as the borderless
+   button banks of DOpus5 do; menus and pop-ups have no such gadget */
+static BOOL HasDragGadget(struct Gadget *gad)
+{
+    for (; gad; gad = gad->NextGadget)
+        if ((gad->GadgetType & GTYP_SYSTYPEMASK) == GTYP_WDRAGGING)
+            return TRUE;
+    return FALSE;
+}
+
+VOID OpenXWindow(struct Window *win, struct Gadget *gadgets, struct BitMap **windowBitMap,
+        struct Layer_Info **layerInfo, struct IntuitionBase *IntuitionBase, struct GfxBase *GfxBase,
+        struct LayersBase * LayersBase)
 {
     Display *xd;
     Window xw;
@@ -618,11 +988,12 @@ VOID OpenXWindow(struct Window *win, struct BitMap **windowBitMap, struct Layer_
     xs = DefaultScreen(xd);
     xw = XCreateSimpleWindow(xd, RootWindow(xd, xs), win->LeftEdge, win->TopEdge, win->Width, win->Height, 0,
                             BlackPixel(xd, xs), WhitePixel(xd, xs));
-    if (win->Title)
-        XStoreName(xd, xw, win->Title);
+    storewindowtitle(xd, xw, win->Title);
 
+    /* EnterWindowMask: the crossing after a drag the window manager took over
+       tells the x11 HIDD that the button is up (SendToWM_MoveResizeDrag()) */
     XSelectInput(xd, xw, ButtonPressMask | ButtonReleaseMask | ExposureMask | PointerMotionMask | StructureNotifyMask
-            | KeyPressMask | KeyReleaseMask | FocusChangeMask);
+            | KeyPressMask | KeyReleaseMask | FocusChangeMask | EnterWindowMask);
 
     wm_delete_window = atoms[ATOM_WM_DELETE_WINDOW];
     XSetWMProtocols(xd, xw, &wm_delete_window, 1);
@@ -633,20 +1004,31 @@ VOID OpenXWindow(struct Window *win, struct BitMap **windowBitMap, struct Layer_
     hints->y        = win->TopEdge;
     hints->width    = win->Width;
     hints->height   = win->Height;
+    /* In the frame of the window manager the position is that of the window
+       itself: the frame goes around it, and a window reopened at its saved
+       position does not creep down by the height of the title bar */
+    if (IW(win)->HostDecoration)
+    {
+        hints->flags |= PWinGravity;
+        hints->win_gravity = StaticGravity;
+    }
     XSetWMNormalHints(xd, xw, hints);
     XFree(hints);
 
-    /* Set the window class */
+    /* Set the window class; the instance name is the program's, so the
+       panel and the window manager can tell the programs apart */
     classhint = XAllocClassHint();
-    classhint->res_name = NULL;
+    classhint->res_name = program_invocation_short_name;
     classhint->res_class = INTUIXWINDOWCLASS;
     XSetClassHint(xd, xw, classhint);
     XFree(classhint);
 
-    /* Set _NET_WM_WINDOW_TYPE */
+    /* Set _NET_WM_WINDOW_TYPE: borderless windows (menus, pop-ups) are docks,
+       above the other windows and not on the panel, unless the user can
+       move them like the window of a program */
     window_type_value = atoms[ATOM__NET_WM_WINDOW_TYPE_NORMAL];
 
-    if ((win->Flags & WFLG_BORDERLESS) && !(win->Flags & WFLG_BACKDROP))
+    if ((win->Flags & WFLG_BORDERLESS) && !(win->Flags & WFLG_BACKDROP) && !HasDragGadget(gadgets))
         window_type_value = atoms[ATOM__NET_WM_WINDOW_TYPE_DOCK];
 
     if (win->Flags & WFLG_BACKDROP)
@@ -654,7 +1036,22 @@ VOID OpenXWindow(struct Window *win, struct BitMap **windowBitMap, struct Layer_
 
     XChangeProperty(xd, xw, atoms[ATOM__NET_WM_WINDOW_TYPE], XA_ATOM, 32, PropModeReplace, (unsigned char *) &window_type_value, 1);
 
-    /* Inform the window manager not to put any decorations on the window, they will be rendered by Intuition */
+    /* A borderless window the user moves by its drag gadget is a tool palette
+       (the button banks of DOpus5): stacked like the other windows, but not
+       on the panel, in the pager or in Alt+Tab. The initial state, read by
+       the window manager when the window maps */
+    if ((win->Flags & WFLG_BORDERLESS) && !(win->Flags & WFLG_BACKDROP) && HasDragGadget(gadgets))
+    {
+        Atom state[2];
+
+        state[0] = atoms[ATOM__NET_WM_STATE_SKIP_TASKBAR];
+        state[1] = atoms[ATOM__NET_WM_STATE_SKIP_PAGER];
+        XChangeProperty(xd, xw, atoms[ATOM__NET_WM_STATE], XA_ATOM, 32, PropModeReplace, (unsigned char *) state, 2);
+    }
+
+    /* Inform the window manager not to put any decorations on the window, they will be rendered by Intuition;
+       a window with WA_HostDecoration gets the frame of the window manager instead, with the buttons and
+       actions of the title bar gadgets it asked for */
     {
         struct
         {
@@ -666,9 +1063,54 @@ VOID OpenXWindow(struct Window *win, struct BitMap **windowBitMap, struct Layer_
         } mwmHints;
 
         Atom _motif_wm_hints = atoms[ATOM__MOTIF_WM_HINTS];
-        mwmHints.flags = (1L << 1); /* DECORATIONS */
+        /* All five fields go to the X server */
+        memset(&mwmHints, 0, sizeof(mwmHints));
+        mwmHints.flags = MWM_HINTS_DECORATIONS;
         mwmHints.decorations = 0; /* No decorations */
+        if (IW(win)->HostDecoration)
+        {
+            ULONG asked = IW(win)->HostFlags;
+
+            mwmHints.flags |= MWM_HINTS_FUNCTIONS;
+            mwmHints.functions = MWM_FUNC_MINIMIZE;
+            mwmHints.decorations = MWM_DECOR_BORDER | MWM_DECOR_TITLE | MWM_DECOR_MENU | MWM_DECOR_MINIMIZE;
+            if (asked & WFLG_DRAGBAR)
+                mwmHints.functions |= MWM_FUNC_MOVE;
+            if (asked & WFLG_SIZEGADGET)
+            {
+                mwmHints.functions |= MWM_FUNC_RESIZE;
+                mwmHints.decorations |= MWM_DECOR_RESIZEH;
+            }
+            if (asked & WFLG_HASZOOM)
+            {
+                mwmHints.functions |= MWM_FUNC_MAXIMIZE;
+                mwmHints.decorations |= MWM_DECOR_MAXIMIZE;
+            }
+            if (asked & WFLG_CLOSEGADGET)
+                mwmHints.functions |= MWM_FUNC_CLOSE;
+        }
         XChangeProperty(xd, xw, _motif_wm_hints, _motif_wm_hints, 32, PropModeReplace, (unsigned char *) &mwmHints, 5);
+    }
+
+    /* Other X11 programs may drop files on the window (XDND version 5); the
+       x11 task takes the drop and HandleFromX11() passes the files on */
+    {
+        Atom version = 5;
+        XChangeProperty(xd, xw, atoms[ATOM_XdndAware], XA_ATOM, 32, PropModeReplace, (unsigned char *) &version, 1);
+    }
+
+    /* _AXRT_WINDOW: the process and the Intuition window of this X window
+       (CARDINAL: pid, low and high 32 bits of the struct Window address).
+       A Linux helper of the program, e.g. a dialog of the desktop, finds
+       the X window of an Intuition window by it and makes itself transient
+       for that window. */
+    {
+        unsigned long data[3];
+
+        data[0] = (unsigned long) getpid();
+        data[1] = (unsigned long) ((IPTR) win & 0xffffffffUL);
+        data[2] = (unsigned long) (((UQUAD)(IPTR) win) >> 32);
+        XChangeProperty(xd, xw, atoms[ATOM__AXRT_WINDOW], XA_CARDINAL, 32, PropModeReplace, (unsigned char *) data, 3);
     }
 
     int_completewindowopening(xw, win->WScreen->RastPort.BitMap, win->Width, win->Height, windowBitMap, layerInfo, IntuitionBase);
@@ -731,6 +1173,10 @@ VOID XWindowLimits(struct Window *win, struct IntuitionBase *IntuitionBase)
 
     XSetWMNormalHints(xd, xw, hints);
     XFree(hints);
+
+    /* The window manager has to have the hints before a request to size the
+       window, which goes through another connection (ChangeWindowBox()) */
+    XSync(xd, False);
 }
 
 

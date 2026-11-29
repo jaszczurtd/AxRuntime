@@ -27,6 +27,9 @@ struct filehandle
     void * fd;			/* Object itself				    */
     struct DosList *dl;		/* Volume node					    */
     unsigned int locks;         /* Number of open locks				    */
+#ifdef AXRT_INOTIFY
+    void * notify;              /* Volume handle: change notification state	    */
+#endif
     struct PlatformHandle ph;	/* Platform-specific data			    */
 };
 
@@ -52,6 +55,23 @@ struct emulbase
 #define KernelBase  emulbase->KernelBase
 
 AROS_PROCP(EmulHandlerMain);
+
+#ifdef AXRT_INOTIFY
+/* Host change notification (inotify), emul_host_unix.c. Plain C types only:
+   the AROS and host sides see different headers. */
+struct emul_nevent
+{
+    int  wd;            /* watch descriptor */
+    int  dir;           /* the event concerns the watched object itself */
+    char name[256];     /* entry name inside a watched directory, or "" */
+};
+int  EmulNotify_Init(void);
+int  EmulNotify_AddWatch(int fd, const char *hostpath);
+void EmulNotify_RmWatch(int fd, int wd);
+int  EmulNotify_Read(int fd, struct emul_nevent *events, int max);
+void EmulNotify_Close(int fd);
+int  EmulNotify_IsDir(const char *hostpath);
+#endif
 
 /* File name manipulation functions (filenames.c) */
 BOOL shrink(char *filename);
@@ -79,6 +99,15 @@ SIPTR DoSeek(struct emulbase *emulbase, struct filehandle *fh, SIPTR Offset, ULO
 LONG DoMkDir(struct emulbase *emulbase, struct filehandle *fh, ULONG protect);
 LONG DoDelete(struct emulbase *emulbase, char *name);
 LONG DoChMod(struct emulbase *emulbase, char *filename, ULONG prot);
+#ifdef AXRT_XATTR
+LONG DoSetComment(struct emulbase *emulbase, char *filename, const char *comment);
+#endif
+#ifdef AXRT_FIB_SIZE64
+/* Full size of the handle's object (0 if it cannot be read) */
+UQUAD DoEntrySize64(struct emulbase *emulbase, struct filehandle *fh);
+/* fib_Size and the full size in fib_Reserved */
+void SetFibSize64(struct FileInfoBlock *fib, UQUAD size);
+#endif
 LONG DoHardLink(struct emulbase *emulbase, char *fn, char *oldfile);
 LONG DoSymLink(struct emulbase *emulbase, char *dest, char *src);
 LONG DoRename(struct emulbase *emulbase, char *filename, char *newfilename);
@@ -94,6 +123,13 @@ LONG DoExamineAll(struct emulbase *emulbase, struct filehandle *fh, struct ExAll
                   struct ExAllControl *eac, ULONG size, ULONG type, struct DosLibrary *DOSBase);
 
 char *GetHomeDir(struct emulbase *emulbase, char *user);
+/* AxRT: the components of a host path, from offset from on, that a program
+   took cut from a FileInfoBlock (107 characters) as the longer names on the
+   host; NULL when nothing changes, else a new path (mempool) */
+char *DoLongNames(struct emulbase *emulbase, char *path, int from);
+#ifdef AXRT_RAM_DISK
+BOOL GetRamDir(struct emulbase *emulbase, char *dir, ULONG len);
+#endif
 ULONG GetCurrentDir(struct emulbase *emulbase, char *path, ULONG len);
 BOOL CheckDir(struct emulbase *emulbase, char *name);
 

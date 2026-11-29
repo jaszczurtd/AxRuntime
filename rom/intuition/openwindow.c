@@ -46,6 +46,7 @@ struct OpenWindowActionMsg
     struct Region               *shape;
     struct Hook                 *shapehook;
     struct Layer                *parentlayer;
+    struct Gadget               *gadgets;      /* AxRT: WA_Gadgets, for OpenXWindow() */
     BOOL                             invisible;
     BOOL                             success;
 };
@@ -122,6 +123,8 @@ static VOID int_openwindow(struct OpenWindowActionMsg *msg,
     ULONG                                moreFlags = 0;
     ULONG                                helpgroup = 0;
     ULONG                                extrabuttons = 0, extrabuttonsid = ETI_Dummy;
+    BOOL                                 hostDecoration = FALSE;
+    ULONG                                hostFlags = 0;
   //ULONG                                      lock;
     ULONG                            windowinvisible = FALSE;
     BOOL                                 driver_init_done = FALSE, have_helpgroup = FALSE;
@@ -320,6 +323,10 @@ moreFlags |= (name); else moreFlags &= ~(name)
 
             case WA_ToolBox:
                 MODIFY_FLAG(WFLG_TOOLBOX);
+                break;
+
+            case WA_HostDecoration:
+                hostDecoration = (tag->ti_Data != 0);
                 break;
 
             case WA_Zoom:
@@ -576,6 +583,22 @@ moreFlags |= (name); else moreFlags &= ~(name)
         nw.Flags &= ~(WFLG_SIZEBRIGHT|WFLG_SIZEBBOTTOM|WFLG_SIZEGADGET);
     }
 
+    /* AxRT: the frame of the window manager (WA_HostDecoration) takes the
+       title bar and its gadgets, of a window that has a title bar. The
+       gadgets asked for decide the buttons and actions of that frame
+       (intuition_x.c) */
+    if (hostDecoration && !(nw.Flags & (WFLG_BORDERLESS | WFLG_BACKDROP)) &&
+        (nw.Title || (nw.Flags & (WFLG_DRAGBAR | WFLG_CLOSEGADGET | WFLG_DEPTHGADGET | WFLG_HASZOOM))))
+    {
+        hostFlags = nw.Flags & (WFLG_DRAGBAR | WFLG_CLOSEGADGET | WFLG_DEPTHGADGET | WFLG_HASZOOM | WFLG_SIZEGADGET);
+        nw.Flags &= ~(WFLG_DRAGBAR | WFLG_CLOSEGADGET | WFLG_DEPTHGADGET | WFLG_HASZOOM);
+        extrabuttons = 0;
+    }
+    else
+    {
+        hostDecoration = FALSE;
+    }
+
     /* Find out on which Screen the window must open */
 
         /* (cyfm 03/03/03 check for nw.Type == PUBLICSCREEN as well, some programs
@@ -713,6 +736,8 @@ moreFlags |= (name); else moreFlags &= ~(name)
 
     ((struct IntWindow *)w)->extrabuttons = extrabuttons;
     ((struct IntWindow *)w)->extrabuttonsid = extrabuttonsid;
+    ((struct IntWindow *)w)->HostDecoration = hostDecoration;
+    ((struct IntWindow *)w)->HostFlags = hostFlags;
 
     /*    w->RPort     = rp; */
 
@@ -735,9 +760,14 @@ moreFlags |= (name); else moreFlags &= ~(name)
         w->BorderTop    = w->WScreen->WBorTop;
     #endif
         w->BorderBottom = w->WScreen->WBorBottom;
+
+        /* AxRT: under the title bar of the window manager the top border is
+           as thin as the side ones */
+        if (hostDecoration)
+            w->BorderTop = w->WScreen->WBorLeft;
     }
 
-    if (!(w->Flags & WFLG_BORDERLESS))
+    if (!(w->Flags & WFLG_BORDERLESS) && !hostDecoration)
     if (nw.Title || (w->Flags & (WFLG_DRAGBAR | WFLG_CLOSEGADGET | WFLG_DEPTHGADGET)))
     {
         /* this is a hack. the correct way to adjust (increase if necessary)
@@ -1066,6 +1096,7 @@ moreFlags |= (name); else moreFlags &= ~(name)
     msg.shape = shape;
     msg.shapehook = shapehook;
     msg.parentlayer = parentl;
+    msg.gadgets = nw.FirstGadget;
     msg.invisible = windowinvisible;
     msg.success = FALSE;
 
@@ -1310,7 +1341,7 @@ static VOID int_openwindow(struct OpenWindowActionMsg *msg,
     if (w->Width == 0) w->Width = 1;
     if (w->Height == 0) w->Height = 1;
 
-    OpenXWindow(w, &windowBitMap, &layerInfo, IntuitionBase, GfxBase, LayersBase);
+    OpenXWindow(w, msg->gadgets, &windowBitMap, &layerInfo, IntuitionBase, GfxBase, LayersBase);
 
 #ifdef SKINS
     //install transp layer hook!
@@ -1635,13 +1666,15 @@ static VOID int_openwindow(struct OpenWindowActionMsg *msg,
 
             AddResourceToList(w, RESOURCE_WINDOW, IntuitionBase);
 
+            /* ActivateWindow() only asks the window manager to focus the
+               window, and the frame is drawn when the focus comes (FocusIn).
+               Without a window manager, or with one that keeps the focus
+               elsewhere, it never comes: draw the frame now, as for a window
+               opened inactive */
+            RefreshWindowFrame(w);
             if (w->Flags & WFLG_ACTIVATE)
             {
                 ActivateWindow(w);
-            }
-            else
-            {
-                RefreshWindowFrame(w);
             }
 
             msg->success = TRUE;

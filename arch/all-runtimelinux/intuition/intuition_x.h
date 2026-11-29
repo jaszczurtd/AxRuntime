@@ -23,10 +23,17 @@ VOID SendToWM_Restack(struct Window *win, WORD topbottom, struct IntuitionBase *
 VOID SendToWM_Move(struct Window *win, WORD new_left, WORD new_top, struct IntuitionBase *IntuitionBase);
 VOID SendToWM_Resize(struct Window *win, WORD new_width, WORD new_height, struct IntuitionBase *IntuitionBase);
 VOID SendToWM_Minimize(struct Window *win, struct IntuitionBase *IntuitionBase);
+BOOL SendToWM_MoveResizeDrag(struct Window *win, LONG direction, struct IntuitionBase *IntuitionBase);
+#define WM_MOVERESIZE_SIZE_BOTTOMRIGHT 4
+#define WM_MOVERESIZE_MOVE 8
 VOID SendToWM_SetScreenBarTitle(struct Window *win, struct IntuitionBase *IntuitionBase);
+VOID SetXWindowTitle(struct Window *win, struct IntuitionBase *IntuitionBase);
 
-VOID OpenXWindow(struct Window *win, struct BitMap **windowBitMap, struct Layer_Info **layerInfo,
-    struct IntuitionBase *IntuitionBase, struct GfxBase *GfxBase, struct LayersBase * LayersBase);
+/* gadgets: the gadget list given to OpenWindow() (WA_Gadgets), which
+   Intuition adds to the window only after this call */
+VOID OpenXWindow(struct Window *win, struct Gadget *gadgets, struct BitMap **windowBitMap,
+    struct Layer_Info **layerInfo, struct IntuitionBase *IntuitionBase, struct GfxBase *GfxBase,
+    struct LayersBase * LayersBase);
 VOID XWindowLimits(struct Window *win, struct IntuitionBase *IntuitionBase);
 VOID GetXScreenDimensions(WORD *width, WORD *height, struct IntuitionBase *IntuitionBase);
 BOOL IsXWindowMinimized(struct Window *win, struct IntuitionBase *IntuitionBase);

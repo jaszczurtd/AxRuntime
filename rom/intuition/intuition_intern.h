@@ -862,7 +862,7 @@ struct IntIntuiMessage
     (gi)->gi_RastPort = (IS_SCREEN_GADGET(gad) ? \
     ((gi)->gi_Screen->BarLayer ? (gi)->gi_Screen->BarLayer->rp : NULL) : \
     (IS_BORDER_GADGET(gad) ?  (w)->BorderRPort : \
-    ((req) ? ((req)->ReqLayer->rp) : (w)->RPort)) \
+    ((req) && (req)->ReqLayer ? ((req)->ReqLayer->rp) : (w)->RPort)) \
 )
 
 
@@ -1010,6 +1010,8 @@ struct IntWindow
     IPTR                    DecorUserBuffer;
 
     IPTR                    XWindow;
+    BOOL                    HostDecoration; /* AxRT: frame of the window manager (WA_HostDecoration) */
+    ULONG                   HostFlags;      /* AxRT: WFLG_ title bar gadgets the window asked for */
 };
 
 #define SPFLAG_ICONIFIED    	1
@@ -1378,6 +1380,9 @@ struct GroupGData
 /* DragBarClass */
 struct dragbar_data
 {
+    /* AxRT: the window manager moves the window (SendToWM_MoveResizeDrag()) */
+    BOOL    	     wm_drag;
+
     /* Current left- and topedge of moving window. Ie when the user releases
     the LMB after a windowdrag, the window's new coords will be (curleft, curtop)
     */
@@ -1423,6 +1428,9 @@ struct dragbar_data
 /* SizeButtonClass */
 struct sizebutton_data
 {
+    /* AxRT: the window manager resizes the window (SendToWM_MoveResizeDrag()) */
+    BOOL    	     wm_drag;
+
 
     /* The current width and height of the rubber band frame */
     ULONG   	     width;

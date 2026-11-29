@@ -136,6 +136,18 @@ static int GM_UNIQUENAME(init)(LIBBASETYPEPTR GPBase)
     InitSemaphore(&GPBase->gp_QueueLock);
     InitSemaphore(&GPBase->gp_Lock);
     NEWLIST(&GPBase->gp_PendingQueue);
+#if defined(__AROSEXEC_SMP__)
+    {
+        struct ExecLockBase *ExecLockBase;
+
+        if ((ExecLockBase = OpenResource("execlock.resource")) != NULL)
+        {
+            GPBase->gp_EventLock = AllocLock();
+            if (GPBase->gp_EventLock)
+                GPBase->gp_ExecLockBase = ExecLockBase;
+        }
+    }
+#endif
 
     GPBase->gp_Interrupt.is_Node.ln_Type = NT_INTERRUPT;
     GPBase->gp_Interrupt.is_Node.ln_Pri  = 0;
@@ -405,6 +417,7 @@ AROS_LH1(void, beginio,
            the unit didn't trig on the events thate were in the queue. */
         
         Disable(); /* !! */
+        gpEventLock(GPBase);
         
         if (gpUn->gpu_readPos == GPBase->gp_writePos)
         {
@@ -433,6 +446,7 @@ AROS_LH1(void, beginio,
                     (struct Node *)ioreq);
         }
         
+        gpEventUnlock(GPBase);
         Enable();
         
         break;
@@ -464,6 +478,7 @@ AROS_LH1(LONG, abortio,
     LONG ret = -1;
     
     Disable();
+    gpEventLock(GPBase);
 
     if (gpUn->gpu_flags & GBUF_PENDING)
     {
@@ -483,6 +498,7 @@ AROS_LH1(LONG, abortio,
         }
     }
 
+    gpEventUnlock(GPBase);
     Enable();
     
     return ret;
@@ -535,6 +551,7 @@ static VOID mouseCallback(struct GameportBase *GPBase,
     DCB(bug("[GamePort] %s: pushing event %d @ %d,%d to event-buffer\n", __func__, amigacode, ev->x, ev->y));
 
     Disable();
+    gpEventLock(GPBase);
 
     GPBase->gp_eventBuffer[GPBase->gp_writePos++] = amigacode;
     GPBase->gp_eventBuffer[GPBase->gp_writePos++] = ev->x;
@@ -559,6 +576,7 @@ static VOID mouseCallback(struct GameportBase *GPBase,
 #endif
     }
 
+    gpEventUnlock(GPBase);
     Enable();
 }
 

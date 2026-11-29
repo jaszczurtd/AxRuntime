@@ -90,9 +90,17 @@ static void SetPointerPos(struct IMonitorNode *data, struct IntuitionBase *Intui
      )
     if (data->pointer)
     {
-        /* Update sprite position, just for backwards compatibility */
-        data->pointer->sprite->es_SimpleSprite.x = x;
-        data->pointer->sprite->es_SimpleSprite.y = y;
+        /* Update sprite position, just for backwards compatibility. The input
+           handler moves the pointer while a task may replace it; the lock
+           keeps the replaced pointer from being freed under this write */
+        ULONG lock = LockIBase(0);
+
+        if (data->pointer)
+        {
+            data->pointer->sprite->es_SimpleSprite.x = x;
+            data->pointer->sprite->es_SimpleSprite.y = y;
+        }
+        UnlockIBase(lock);
     }
 
     DEBUG_POINTER(bug("[Monitor] %s: Physical co-ordinates %d,%d\n", __func__, x, y);)
@@ -1085,6 +1093,13 @@ IPTR MonitorClass__OM_DISPOSE(Class *cl, Object *o, Msg msg)
 
     ReleaseSemaphore(&GetPrivIBase(IntuitionBase)->MonitorListSem);
 
+    /* Give back the pointer this monitor showed */
+    if (data->pointer)
+    {
+        ReleaseSharedPointer(data->pointer, IntuitionBase);
+        data->pointer = NULL;
+    }
+
     if (data->gamma)
         FreeMem(data->gamma, 256 * 3);
 
@@ -1911,6 +1926,26 @@ IPTR MonitorClass__MM_SetPointerShape(Class *cl, Object *obj, struct msSetPointe
 
     DEBUG_POINTER(bug("[Monitor] %s: Display SpriteType = %08x\n", __func__, data->SpriteType);)
 
+    /* AxRT: over the windows of a runtime program the pointer looks as over
+       the rest of the desktop, so the default and the busy pointer of
+       Intuition become the cursors of the host; pointers of programs stay
+       pictures */
+    {
+        struct SharedPointer *def = NULL, *busy = NULL;
+        Object *obj;
+
+        if ((obj = GetPrivIBase(IntuitionBase)->DefaultPointer))
+            GetAttr(POINTERA_SharedPointer, obj, (IPTR *)&def);
+        if ((obj = GetPrivIBase(IntuitionBase)->BusyPointer))
+            GetAttr(POINTERA_SharedPointer, obj, (IPTR *)&busy);
+        if (msg->pointer == def || msg->pointer == busy)
+        {
+            res = HIDD_Gfx_SetCursorShape(data->handle->gfxhidd, NULL,
+                (msg->pointer == def) ? vHidd_Gfx_HostCursor_Default : vHidd_Gfx_HostCursor_Busy, 0);
+            goto shown;
+        }
+    }
+
     bm = msg->pointer->sprite->es_BitMap;
     if (!IS_HIDD_BM(bm))
     {
@@ -1929,11 +1964,24 @@ IPTR MonitorClass__MM_SetPointerShape(Class *cl, Object *obj, struct msSetPointe
     }
 
     res = HIDD_Gfx_SetCursorShape(data->handle->gfxhidd, HIDD_BM_OBJ(bm), msg->pointer->xoffset, msg->pointer->yoffset);
+shown:
     DEBUG_POINTER(bug("[Monitor] %s: SetCursorShape() returned %d\n", __func__, res));
     if (res) {
+        struct SharedPointer *old;
+        ULONG lock;
+
+        /* The monitor holds a reference to the pointer it shows. Without one,
+           CloseScreen() freed the pointer of the screen while it was still
+           shown, and SetPointerPos() wrote to the freed sprite */
+        ObtainSharedPointer(msg->pointer, IntuitionBase);
+        lock = LockIBase(0);
+        old = data->pointer;
         data->pointer = msg->pointer;
         /* Fix up sprite position incase the hotspot changed */
         SetPointerPos(data, IntuitionBase);
+        if (old)
+            ReleaseSharedPointer(old, IntuitionBase);
+        UnlockIBase(lock);
     }
 
     return res;

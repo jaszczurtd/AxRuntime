@@ -256,6 +256,8 @@ struct gfx_data
     int		 depth;
     Colormap	 colmap;
     Cursor	 cursor;
+    Cursor	 image_cursor;   /* AxRT: the cursor made from a pointer picture */
+    Cursor	 busy_cursor;    /* AxRT: the busy cursor of the desktop         */
 
     /* baseclass for CreateObject */
     OOP_Class *basebm;
@@ -288,6 +290,14 @@ ULONG x11clipboard_init(struct x11_staticdata *);
 VOID  x11clipboard_handle_commands(struct x11_staticdata *);
 BOOL  x11clipboard_want_event(XEvent *);
 VOID  x11clipboard_handle_event(struct x11_staticdata *, XEvent *);
+
+VOID  x11xdnd_init(struct x11_staticdata *);
+BOOL  x11xdnd_handle_event(struct x11_staticdata *, XEvent *);
+
+ULONG x11hotkeys_init(struct x11_staticdata *);
+VOID  x11hotkeys_handle_signals(struct x11_staticdata *);
+VOID  x11hotkeys_mapping_changed(struct x11_staticdata *);
+BOOL  x11hotkeys_handle_event(struct x11_staticdata *, XEvent *);
 
 int X11_Init(struct x11_staticdata *xsd);
 

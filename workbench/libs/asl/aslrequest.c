@@ -10,11 +10,125 @@
 #include <string.h>
 #include <intuition/intuition.h>
 #include "asl_intern.h"
+#include "axrt_filechooser.h"
 
 struct LayoutData *AllocCommon(ULONG, struct IntReq *, APTR, struct AslBase_intern *);
 VOID FreeCommon(struct LayoutData *, struct AslBase_intern *);
 BOOL HandleEvents(struct LayoutData *, struct AslReqInfo *, struct AslBase_intern *);
 
+
+
+struct HostSelection
+{
+    struct IntFileReq *internal;
+    struct FileRequester *request;
+    struct AslBase_intern *base;
+};
+
+/* Allocate the entire result before replacing the previous one. The public
+   requester retains its ASL-owned strings, WBArgs and single drawer lock. */
+static int PublishHostSelection(void *context, const char *drawer, const char *const *files, unsigned int count)
+{
+    struct HostSelection *selection = context;
+    struct IntFileReq *internal = selection->internal;
+    struct FileRequester *request = selection->request;
+    struct AslBase_intern *base = selection->base;
+    APTR pool = internal->ifr_IntReq.ir_MemPool;
+    STRPTR newdrawer = NULL, newfile = NULL, pattern = request->fr_Pattern;
+    struct WBArg *args = NULL;
+    BPTR lock = 0;
+    unsigned int index = 0;
+
+    if (count > 32767)
+        return 0;
+    newdrawer = VecPooledCloneString(drawer, NULL, pool, base);
+    newfile = VecPooledCloneString(count ? files[0] : "", NULL, pool, base);
+    if (!newdrawer || !newfile)
+        goto cleanup;
+
+    if ((internal->ifr_Flags1 & FRF_DOMULTISELECT) && count)
+    {
+        lock = Lock(newdrawer, ACCESS_READ);
+        if (!lock || !(args = MyAllocVecPooled(pool, sizeof(*args) * count, base)))
+            goto cleanup;
+        for (; index < count; index++)
+        {
+            args[index].wa_Name = VecPooledCloneString(files[index], NULL, pool, base);
+            if (!args[index].wa_Name)
+                goto cleanup;
+            args[index].wa_Lock = lock;
+        }
+    }
+
+    MyFreeVecPooled(request->fr_Drawer, base);
+    MyFreeVecPooled(request->fr_File, base);
+    StripRequester(request, ASL_FileRequest, base);
+    request->fr_Drawer = internal->ifr_Drawer = newdrawer;
+    request->fr_File = internal->ifr_File = newfile;
+    request->fr_Pattern = pattern;
+    request->fr_ArgList = args;
+    request->fr_NumArgs = args ? count : 0;
+    if (internal->ifr_GetSortBy)
+        *internal->ifr_GetSortBy = internal->ifr_SortBy;
+    if (internal->ifr_GetSortOrder)
+        *internal->ifr_GetSortOrder = internal->ifr_SortOrder;
+    if (internal->ifr_GetSortDrawers)
+        *internal->ifr_GetSortDrawers = internal->ifr_SortDrawers;
+    return 1;
+
+cleanup:
+    while (index > 0)
+        MyFreeVecPooled(args[--index].wa_Name, base);
+    MyFreeVecPooled(args, base);
+    if (lock)
+        UnLock(lock);
+    MyFreeVecPooled(newdrawer, base);
+    MyFreeVecPooled(newfile, base);
+    return 0;
+}
+
+static int HostFileRequest(struct ReqNode *node, struct TagItem *tags, struct AslBase_intern *base)
+{
+    AxrtFileChooserHook choose = (AxrtFileChooserHook)GetTagData(AXRT_ASL_FILE_CHOOSER, 0, tags);
+    struct IntFileReq *internal = (struct IntFileReq *)node->rn_IntReq;
+    struct IntReq *common = &internal->ifr_IntReq;
+    const char *pattern = NULL;
+    struct HostSelection selection = { internal, node->rn_Req, base };
+    struct AxrtFileChooser request;
+
+    /* An ASL callback needs ASL events. A reject pattern or a binary accept
+       pattern with no equivalent text likewise stays with ASL. */
+    if (!choose || common->ir_IntuiMsgFunc || internal->ifr_FilterFunc || internal->ifr_HookFunc ||
+        internal->ifr_RejectPattern || (internal->ifr_Flags2 & FRF_FILTERDRAWERS))
+        return -1;
+
+    if (internal->ifr_AcceptPattern)
+    {
+        CONST_STRPTR accept = (CONST_STRPTR)GetTagData(ASLFR_AcceptPattern, 0, tags);
+        char compiled[515];
+
+        if (!accept || !internal->ifr_Pattern || strlen(internal->ifr_Pattern) > 255 ||
+            ParsePatternNoCase(internal->ifr_Pattern, compiled, sizeof(compiled)) < 0 ||
+            strcmp(compiled, accept))
+            return -1;
+        pattern = internal->ifr_Pattern;
+    }
+    else if (internal->ifr_Flags1 & FRF_DOPATTERNS)
+        pattern = internal->ifr_Pattern;
+
+    request = (struct AxrtFileChooser){
+        common->ir_Window,
+        common->ir_TitleText ? common->ir_TitleText : GetString(common->ir_TitleID, common->ir_Catalog, base),
+        common->ir_PositiveText,
+        common->ir_NegativeText,
+        internal->ifr_Drawer,
+        internal->ifr_File,
+        pattern,
+        internal->ifr_Flags1, internal->ifr_Flags2,
+        PublishHostSelection, &selection
+    };
+    return choose(&request);
+}
 
 #define SDEBUG 0
 #define DEBUG 0
@@ -103,6 +217,14 @@ BOOL HandleEvents(struct LayoutData *, struct AslReqInfo *, struct AslBase_inter
         pta.pta_Tags    = tagList;
 
         CallHookPkt(&(reqinfo->ParseTagsHook), &pta, ASLB(AslBase));
+    }
+
+    if (intreq->ir_ReqType == ASL_FileRequest && tagList)
+    {
+        int host = HostFileRequest(reqnode, tagList, ASLB(AslBase));
+
+        if (host >= 0)
+            return host > 0;
     }
 
     /* Now do the layout stuff */

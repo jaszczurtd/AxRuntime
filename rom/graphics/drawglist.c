@@ -101,6 +101,14 @@
                          */
                         if (0 != (CurVSprite->Flags & SAVEBACK) && NULL != CurVSprite->VSBob)
                         {
+                                /*
+                                 * AddVSprite() leaves the conversion to the drawing, so
+                                 * the save buffer of a new Bob does not exist yet
+                                 */
+                                _ValidateIntVSprite(CurVSprite->IntVSprite,
+                                                    rp,
+                                                    FALSE,
+                                                    GfxBase);
                                 BltRastPortBitMap(rp,
                                                   CurVSprite->X,
                                                   CurVSprite->Y,
@@ -125,7 +133,17 @@
                                 /*
                                  * This does not damage the drawpath and clearpath since
                                  * the structure is not freed.
+                                 * Its IntVSprite goes, as in RemVSprite(): AddBob()
+                                 * gives the Bob a new one when it comes back. A
+                                 * ClearPath may still lead here; marked as cleared
+                                 * and without a saved background, the Bob stops
+                                 * _ClearBobAndFollowClearPath() before it uses the
+                                 * IntVSprite (a Bob removed before it was ever
+                                 * drawn is still BWAITING, not BOBNIX).
                                  */
+                                CurVSprite->VSBob->Flags |= BOBNIX;
+                                CurVSprite->Flags &= ~BACKSAVED;
+                                _DeleteIntVSprite(CurVSprite, GfxBase);
                         } else {
                                 /*
                                  * Now draw the VSprite/Bob at its current location.
@@ -211,8 +229,12 @@
                          * Does a DrawPath start here?
                          * If yes, then I will follow the DrawPath
                          * after I am done with this VSprite.
+                         * The tail has an IntVSprite only when AddBob() gave it
+                         * one: not in a list of VSprites alone, nor once
+                         * RemVSprite() freed it as the list became empty.
                          */
-                        if (NULL != CurVSprite->IntVSprite->DrawPath) {
+                        if (NULL != CurVSprite->IntVSprite &&
+                            NULL != CurVSprite->IntVSprite->DrawPath) {
                                 followdrawpath = TRUE;
                                 AfterPathVSprite = CurVSprite->NextVSprite;
                         }

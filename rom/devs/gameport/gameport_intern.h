@@ -51,7 +51,40 @@ struct GameportBase
 
     OOP_AttrBase                HiddInputAB_;
     OOP_AttrBase                HiddMouseAB_;
+#if defined(__AROSEXEC_SMP__)
+    APTR                        gp_ExecLockBase;
+    APTR                        gp_EventLock;           /* see gpEventLock() */
+#endif
 };
+
+/*
+ * AxRT and SMP: the HIDD callback (an X11 thread on AxRT) fills the event
+ * buffer and replies queued requests while tasks queue and abort requests.
+ * Disable() keeps them apart only on one CPU, so the event lock is taken
+ * inside every Disable() section that touches the buffer or the queue.
+ */
+#if defined(__AROSEXEC_SMP__)
+#include <proto/execlock.h>
+
+static inline void gpEventLock(struct GameportBase *GPBase)
+{
+    struct ExecLockBase *ExecLockBase = GPBase->gp_ExecLockBase;
+
+    if (ExecLockBase)
+        ObtainLock(GPBase->gp_EventLock, SPINLOCK_MODE_WRITE, 0);
+}
+
+static inline void gpEventUnlock(struct GameportBase *GPBase)
+{
+    struct ExecLockBase *ExecLockBase = GPBase->gp_ExecLockBase;
+
+    if (ExecLockBase)
+        ReleaseLock(GPBase->gp_EventLock, 0);
+}
+#else
+#define gpEventLock(b)   ((void)0)
+#define gpEventUnlock(b) ((void)0)
+#endif
 
 #ifdef HiddInputAB
 #undef HiddInputAB

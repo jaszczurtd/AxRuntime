@@ -36,6 +36,7 @@ struct TaskParameters
     APTR            tp_InitialPC;
     IPTR            tp_Arguments[8];
     ULONG           tp_ArgumentCount;
+    APTR            tp_FinalPC;
 };
 static void __pthread_trampoline(void *ptr);
 static void process_tags(struct TagItem *tagList, struct TaskParameters *params);
@@ -54,6 +55,7 @@ static void TaskLaunch(struct Task *parent, struct Task *task, struct Hook *plHo
     Remove(&task->tc_Node);
     EXEC_UNLOCK_LIST(&SysBase->TaskReady);
     task->tc_State = TS_RUN;
+    Exec_RunningAdd(task, SysBase);
     pthread_mutex_unlock(&etask->iet_StartupMutex);
     Enable();
 
@@ -260,7 +262,8 @@ static void TaskLaunch(struct Task *parent, struct Task *task, struct Hook *plHo
 
     /* Init new context. */
     pthread_t taskThread;
-    pthread_attr_t sattr;
+    pthread_attr_t cattr, sattr;
+    size_t wantstack = 0, defstack = 0;
     void *stackptr;
     size_t stacksize;
     TEXT pthreadName[16] = {0};
@@ -270,11 +273,29 @@ static void TaskLaunch(struct Task *parent, struct Task *task, struct Hook *plHo
     strncpy(pthreadName, task->tc_Node.ln_Name, 15);
 
     params->tp_InitialPC    = initialPC;
+    params->tp_FinalPC      = finalPC;
     params->tp_Task         = task;
     process_tags(tagList, params);
 
+    /*
+     * The thread runs on its own stack. A stack the caller allocated for
+     * the task (NP_StackSize) only tells how much it asked for: a larger
+     * request than the default thread stack gets that size, a smaller one
+     * keeps the default, because stack sizes chosen for 68k code are too
+     * small for x86_64 code calling glibc. Nobody joins task threads, so
+     * they are created detached.
+     */
+    if (task->tc_SPLower && (IPTR)task->tc_SPUpper > (IPTR)task->tc_SPLower)
+        wantstack = (IPTR)task->tc_SPUpper - (IPTR)task->tc_SPLower + SP_OFFSET;
+    pthread_attr_init(&cattr);
+    pthread_attr_setdetachstate(&cattr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_getstacksize(&cattr, &defstack);
+    if (wantstack > defstack)
+        pthread_attr_setstacksize(&cattr, (wantstack + 0xFFF) & ~(size_t)0xFFF);
+
     pthread_mutex_lock(&etask->iet_StartupMutex);
-    pthread_create(&taskThread, NULL, (APTR)__pthread_trampoline, params);
+    pthread_create(&taskThread, &cattr, (APTR)__pthread_trampoline, params);
+    pthread_attr_destroy(&cattr);
     pthread_setname_np(taskThread, pthreadName);
 
 
@@ -316,9 +337,14 @@ static void __pthread_trampoline(void *ptr)
     struct TaskParameters *params = (struct TaskParameters *)ptr;
     struct IntETask *etask = GetIntETask(params->tp_Task);
 
-    /* Obtaining semaphore means that task setup in parent is complete */
+    /* Obtaining semaphore means that task setup in parent is complete. The
+       mutex is only a gate: holding it for the life of the task would free a
+       locked mutex with the ETask and put it in front of every lock the task
+       takes (ThreadSanitizer's lock-order graph) */
     pthread_mutex_lock(&etask->iet_StartupMutex);
+    pthread_mutex_unlock(&etask->iet_StartupMutex);
     SET_THIS_TASK(params->tp_Task);
+    Exec_BindThread(params->tp_Task);
     switch (params->tp_ArgumentCount)
     {
     case (0):
@@ -335,7 +361,15 @@ static void __pthread_trampoline(void *ptr)
         break;
     }
 
-    FreeMem(params, sizeof(struct TaskParameters));
+    /* Returning from the task function ends the task through finalPC
+       (by default SysBase->TaskExitCode, which calls RemTask()) */
+    {
+        APTR finalPC = params->tp_FinalPC;
+
+        FreeMem(params, sizeof(struct TaskParameters));
+        if (finalPC)
+            ((void(*)(VOID))finalPC)();
+    }
 }
 
 static void process_tags(struct TagItem *tagList, struct TaskParameters *params)

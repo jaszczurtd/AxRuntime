@@ -79,6 +79,9 @@ OOP_Object *X11BM__Root__New(OOP_Class *cl, OOP_Object *o, struct pRoot_New *msg
 
             // have the onscreen bitmap (which is workbench screen) actually an offscreen so that the screen window does not show
             ok = X11BM_InitPM(cl, o, msg->attrList);
+
+            /* AxRT: drawing into it becomes visible through an overlay (X11BM_UpdateOverlay) */
+            data->flags |= BMDF_SCREENPM;
         }
         else
         {
@@ -134,17 +137,22 @@ VOID X11BM__Root__Dispose(OOP_Class *cl, OOP_Object *o, OOP_Msg msg)
 
     D(bug("[X11Bm] %s()\n", __PRETTY_FUNCTION__));
 
+    /*
+     * The window first: X11BM_DisposeFB() waits until the X11 task has
+     * dropped it, so no Expose handled in that task (X11BM_ExposeFB()) can
+     * use the GC once it is freed.
+     */
+    if (data->flags & BMDF_FRAMEBUFFER)
+        X11BM_DisposeFB(data, XSD(cl));
+    else
+        X11BM_DisposePM(data);
+
     if (data->gc)
     {
         HostLib_Lock();
         XCALL(XFreeGC, data->display, data->gc);
         HostLib_Unlock();
     }
-
-    if (data->flags & BMDF_FRAMEBUFFER)
-        X11BM_DisposeFB(data, XSD(cl));
-    else
-        X11BM_DisposePM(data);
 
     OOP_DoSuperMethod(cl, o, msg);
 }
@@ -1467,6 +1475,8 @@ VOID MNAME(Hidd_BitMap__UpdateRect)(OOP_Class *cl, OOP_Object *o, struct pHidd_B
 
     if (data->flags & BMDF_FRAMEBUFFER)
         X11BM_ExposeFB(data, msg->x, msg->y, msg->width, msg->height);
+    else if (data->flags & BMDF_SCREENPM)
+        X11BM_UpdateOverlay(data, msg->x, msg->y, msg->width, msg->height);
 
     XCALL(XFlush, data->display);
 

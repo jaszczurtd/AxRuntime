@@ -71,9 +71,15 @@ static VOID freeclasses(struct x11_staticdata *xsd)
 
 /****************************************************************************************/
 
+int x11hotkeys_error(Display *display, XErrorEvent *ev);
+
 static int MyErrorHandler(Display * display, XErrorEvent * errevent)
 {
     char buffer[256];
+
+    /* an XGrabKey() of a hotkey that another client owns (x11_hotkeys.c) */
+    if (x11hotkeys_error(display, errevent))
+        return 0;
 
 #if USE_XSHM
     extern int xshm_major;
@@ -209,6 +215,7 @@ int X11_Init(struct x11_staticdata *xsd)
         xsd->clipboard_incr_atom        = XCALL(XInternAtom, xsd->display, "INCR", FALSE);
         xsd->clipboard_targets_atom     = XCALL(XInternAtom, xsd->display, "TARGETS", FALSE);
         xsd->utf8_string_atom           = XCALL(XInternAtom, xsd->display, "UTF8_STRING", FALSE);
+        x11xdnd_init(xsd);
 
         xtp.parent      = FindTask(NULL);
         xtp.ok_signal   = SIGBREAKF_CTRL_E;

@@ -51,18 +51,7 @@
 #define min(a,b)        ((a) < (b)) ? (a) : (b)
 #define ALIGN(x)        ((((x) + (__AROS_STRUCTURE_ALIGNMENT - 1)) / __AROS_STRUCTURE_ALIGNMENT) * __AROS_STRUCTURE_ALIGNMENT)
 
-#define isQualifier(x)  ((((x) & ~KEYUPMASK) >= AKC_QUALIFIERS_FIRST) && (((x) & ~KEYUPMASK) <= AKC_QUALIFIERS_LAST))
-
-/* Temporary - we should make a bit vector of this to check for numeric pad keys */
-#define isNumericPad(x)  ((x) == AKC_NUM_1 || (x) == AKC_NUM_2 || \
-                          (x) == AKC_NUM_3 || (x) == AKC_NUM_4 || \
-                          (x) == AKC_NUM_5 || (x) == AKC_NUM_6 || \
-                          (x) == AKC_NUM_7 || (x) == AKC_NUM_8 || \
-                          (x) == AKC_NUM_9 || (x) == AKC_NUM_0 || \
-                          (x) == AKC_NUM_POINT  || (x) == AKC_NUM_ENTER  || \
-                          (x) == AKC_NUM_DASH   || (x) == AKC_NUM_LPAREN || \
-                          (x) == AKC_NUM_RPAREN || (x) == AKC_NUM_SLASH  || \
-                          (x) == AKC_NUM_PLUS   || (x) == AKC_NUM_TIMES)
+/* isQualifier() and isNumericPad() are in abstractkeycodes.h */
 
 #if ALIGN_IS_EVIL
 
@@ -119,6 +108,18 @@ static int GM_UNIQUENAME(Init)(LIBBASETYPEPTR KBBase)
     NEWLIST(&KBBase->kb_ResetHandlerList);
     NEWLIST(&KBBase->kb_PendingQueue);
     NEWLIST(&KBBase->kb_kbunits);
+#if defined(__AROSEXEC_SMP__)
+    {
+        struct ExecLockBase *ExecLockBase;
+
+        if ((ExecLockBase = OpenResource("execlock.resource")) != NULL)
+        {
+            KBBase->kb_EventLock = AllocLock();
+            if (KBBase->kb_EventLock)
+                KBBase->kb_ExecLockBase = ExecLockBase;
+        }
+    }
+#endif
     
     return TRUE;
 }
@@ -310,16 +311,20 @@ AROS_LH1(void, beginio,
 
         case KBD_ADDRESETHANDLER:
             Disable();
+            kbEventLock(KBBase);
             Enqueue((struct List *)(&KBBase->kb_ResetHandlerList),
                     (struct Node *)(ioStd(ioreq)->io_Data));
             KBBase->kb_nHandlers++;
+            kbEventUnlock(KBBase);
             Enable();
             break;
 
         case KBD_REMRESETHANDLER:
             Disable();
+            kbEventLock(KBBase);
             Remove((struct Node *)(ioStd(ioreq)->io_Data));
             KBBase->kb_nHandlers--;
+            kbEventUnlock(KBBase);
             Enable();
             break;
 
@@ -360,6 +365,7 @@ AROS_LH1(void, beginio,
         #endif
         
             Disable(); /* !! */
+            kbEventLock(KBBase);
 
             if(kbUn->kbu_readPos == KBBase->kb_writePos)
             {
@@ -376,6 +382,7 @@ AROS_LH1(void, beginio,
                 writeEvents(ioreq, KBBase);
             }
 
+            kbEventUnlock(KBBase);
             Enable();
 
             break;
@@ -531,6 +538,7 @@ AROS_LH1(LONG, abortio,
     LONG ret = -1;
     
     Disable();
+    kbEventLock(KBBase);
     if(kbUn->kbu_flags & KBUF_PENDING)
     {
         if (ioreq->io_Message.mn_Node.ln_Type == NT_MESSAGE)
@@ -545,6 +553,7 @@ AROS_LH1(LONG, abortio,
             ret = 0;
         }
     }
+    kbEventUnlock(KBBase);
     Enable();
     
     return ret;
@@ -619,6 +628,7 @@ VOID keyCallback(struct KeyboardBase *KBBase, InputIrqData_t keyData)
                 , __func__, keyCode, keFlags));
 
     Disable();
+    kbEventLock(KBBase);
 
     KBBase->kb_keyEventBuffer[KBBase->kb_writePos++] = evtData->kbdevt;
 
@@ -643,6 +653,7 @@ VOID keyCallback(struct KeyboardBase *KBBase, InputIrqData_t keyData)
     if(!IsListEmpty(&KBBase->kb_PendingQueue))
         AROS_INTC1(kbdSendQueuedEvents, KBBase);
 
+    kbEventUnlock(KBBase);
     Enable();
 }
 

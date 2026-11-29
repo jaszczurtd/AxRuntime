@@ -662,8 +662,11 @@ struct Gadget *HandleCustomGadgetRetVal(IPTR retval, struct GadgetInfo *gi, stru
                     (gi->gi_Window))
                 {
                     DEBUG_HANDLECUSTOMRETVAL(dprintf("HandleCustomGadgetRetVal: Send IDCMP_GADGETUP\n"));
-                    // FIXME: route iconify to minimize for now, extremly lame, works with just default decoration!!!
-                    if (((gadget->Width == 20) && (gadget->Height == 31)))
+                    // FIXME: route iconify to minimize for now, works with just default decoration!!!
+                    // Only the iconify gadget of Intuition itself (WA_ExtraGadget_Iconify, as Zune
+                    // asks for it); an iconify gadget of the program, with the same image and size,
+                    // sends IDCMP_GADGETUP like any other gadget
+                    if (gadget == SYSGAD(gi->gi_Window, ICONIFYGAD))
                         SendToWM_Minimize(gi->gi_Window, IntuitionBase);
                     else
                     ih_fire_intuimessage(gi->gi_Window,
@@ -1046,8 +1049,8 @@ struct Gadget *DoActivateGadget(struct Window *win, struct Requester *req, struc
             gpi.gpi_GInfo           = gi;
             gpi.gpi_IEvent          = NULL;
             gpi.gpi_Termination = &termination;
-            gpi.gpi_Mouse.X         = win->MouseX - gi->gi_Domain.Left - GetGadgetLeft(gad, gi->gi_Screen, gi->gi_Window, NULL);
-            gpi.gpi_Mouse.Y         = win->MouseY - gi->gi_Domain.Top  - GetGadgetTop(gad, gi->gi_Screen, gi->gi_Window, NULL);
+            gpi.gpi_Mouse.X         = win->MouseX - gi->gi_Domain.Left - GetGadgetLeft(gad, gi->gi_Screen, gi->gi_Window, req);
+            gpi.gpi_Mouse.Y         = win->MouseY - gi->gi_Domain.Top  - GetGadgetTop(gad, gi->gi_Screen, gi->gi_Window, req);
             gpi.gpi_TabletData  = NULL;
 
             retval = Locked_DoMethodA (win, gad, (Msg)&gpi, IntuitionBase);

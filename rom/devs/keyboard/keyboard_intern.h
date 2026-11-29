@@ -69,7 +69,42 @@ struct KeyboardBase
     ULONG                       kb_pad1[35];
     UWORD                       kb_pad2;
     UBYTE                       kb_MatrixBuffer[KB_MATRIXSIZE];
+
+    /* New fields go here, after the offsets that programs rely on */
+#if defined(__AROSEXEC_SMP__)
+    APTR                        kb_ExecLockBase;
+    APTR                        kb_EventLock;           /* see kbEventLock() */
+#endif
 };
+
+/*
+ * AxRT and SMP: the HIDD callback (an X11 thread on AxRT) fills the event
+ * buffer and replies queued requests while tasks queue and abort requests.
+ * Disable() keeps them apart only on one CPU, so the event lock is taken
+ * inside every Disable() section that touches the buffer or the queue.
+ */
+#if defined(__AROSEXEC_SMP__)
+#include <proto/execlock.h>
+
+static inline void kbEventLock(struct KeyboardBase *KBBase)
+{
+    struct ExecLockBase *ExecLockBase = KBBase->kb_ExecLockBase;
+
+    if (ExecLockBase)
+        ObtainLock(KBBase->kb_EventLock, SPINLOCK_MODE_WRITE, 0);
+}
+
+static inline void kbEventUnlock(struct KeyboardBase *KBBase)
+{
+    struct ExecLockBase *ExecLockBase = KBBase->kb_ExecLockBase;
+
+    if (ExecLockBase)
+        ReleaseLock(KBBase->kb_EventLock, 0);
+}
+#else
+#define kbEventLock(b)   ((void)0)
+#define kbEventUnlock(b) ((void)0)
+#endif
 
 
 typedef struct KBUnit
