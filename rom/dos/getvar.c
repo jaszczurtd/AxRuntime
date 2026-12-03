@@ -14,6 +14,9 @@
 
 static LONG getvar_from(const char *name, const char *volume, STRPTR buffer, LONG size, LONG flags, struct DosLibrary *DOSBase);
 
+/* getvar_from(): the variable exists but could not be read; IoErr() tells why */
+#define GETVAR_READ_ERROR (-2)
+
 /*****************************************************************************
 
     NAME */
@@ -131,7 +134,7 @@ static LONG getvar_from(const char *name, const char *volume, STRPTR buffer, LON
                 {
                     int j = 0;
 
-                    while ((buffer[j] != '\n') && (j < i))
+                    while (j < i && buffer[j] != '\n')
                     {
                         j++;
                     }
@@ -180,11 +183,18 @@ static LONG getvar_from(const char *name, const char *volume, STRPTR buffer, LON
             if (ret >= 0)
                 return ret;
 
+            /* A variable that could not be read is not taken from ENVARC:
+               instead: that copy may be old, and IoErr() has the error */
+            if (ret == GETVAR_READ_ERROR)
+                return -1;
+
             /* If not found in ENV:, look in ENVARC: */
             ret = getvar_from(name, "ENVARC:", buffer, size, flags, DOSBase);
 
             if (ret >= 0)
                 return ret;
+            if (ret == GETVAR_READ_ERROR)
+                return -1;
 
         } /* ! local file only */
     } /* name and buffer */
@@ -226,13 +236,25 @@ static LONG getvar_from(const char *name, const char *volume, STRPTR buffer, LON
         }
         else
         {
+            LONG error = IoErr();
+
             D(bug("GetVar: can't find size\n"));
 
-            return -1;
+            Close(file);
+            SetIoErr(error);
+            return GETVAR_READ_ERROR;
         }
 
         /* We return the number of bytes actually read. */
         i = Read(file, buffer, size);
+        if (i < 0)
+        {
+            LONG error = IoErr();
+
+            Close(file);
+            SetIoErr(error);
+            return GETVAR_READ_ERROR;
+        }
         Close(file);
 
         /* were we supposed to stop after the first "\n"?
@@ -242,7 +264,7 @@ static LONG getvar_from(const char *name, const char *volume, STRPTR buffer, LON
             int j = 0;
             /* lets search for the first '\n' (if any) in the
              * string and replace it by '\0'. */
-            while ((buffer[j] != '\n') && (j < i))
+            while (j < i && buffer[j] != '\n')
             {
                 j++;
             }

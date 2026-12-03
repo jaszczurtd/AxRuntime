@@ -510,6 +510,7 @@ VOID x11task_entry(struct x11task_params *xtpparam)
     struct KeyReleaseInfo kri;
     kri.f12_down = FALSE;
     memset(kri.keys_down, 0, sizeof(kri.keys_down));
+    kri.buttons_down = 0;
     BOOL readxevents = TRUE;
 
     /* copy needed parameter's because they are allocated on the parent's stack */

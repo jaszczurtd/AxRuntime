@@ -27,14 +27,16 @@ struct HostSelection
 
 /* Allocate the entire result before replacing the previous one. The public
    requester retains its ASL-owned strings, WBArgs and single drawer lock. */
-static int PublishHostSelection(void *context, const char *drawer, const char *const *files, unsigned int count)
+static int PublishHostSelection(void *context, const char *drawer, const char *const *files, unsigned int count,
+                                const char *pattern)
 {
     struct HostSelection *selection = context;
     struct IntFileReq *internal = selection->internal;
     struct FileRequester *request = selection->request;
     struct AslBase_intern *base = selection->base;
     APTR pool = internal->ifr_IntReq.ir_MemPool;
-    STRPTR newdrawer = NULL, newfile = NULL, pattern = request->fr_Pattern;
+    STRPTR newdrawer = NULL, newfile = NULL, newpattern = NULL;
+    STRPTR oldpattern = request->fr_Pattern;
     struct WBArg *args = NULL;
     BPTR lock = 0;
     unsigned int index = 0;
@@ -43,7 +45,9 @@ static int PublishHostSelection(void *context, const char *drawer, const char *c
         return 0;
     newdrawer = VecPooledCloneString(drawer, NULL, pool, base);
     newfile = VecPooledCloneString(count ? files[0] : "", NULL, pool, base);
-    if (!newdrawer || !newfile)
+    if (pattern)
+        newpattern = VecPooledCloneString(pattern, NULL, pool, base);
+    if (!newdrawer || !newfile || (pattern && !newpattern))
         goto cleanup;
 
     if ((internal->ifr_Flags1 & FRF_DOMULTISELECT) && count)
@@ -65,7 +69,12 @@ static int PublishHostSelection(void *context, const char *drawer, const char *c
     StripRequester(request, ASL_FileRequest, base);
     request->fr_Drawer = internal->ifr_Drawer = newdrawer;
     request->fr_File = internal->ifr_File = newfile;
-    request->fr_Pattern = pattern;
+    if (pattern)
+    {
+        MyFreeVecPooled(oldpattern, base);
+        oldpattern = newpattern;
+    }
+    request->fr_Pattern = internal->ifr_Pattern = oldpattern;
     request->fr_ArgList = args;
     request->fr_NumArgs = args ? count : 0;
     if (internal->ifr_GetSortBy)
@@ -84,6 +93,7 @@ cleanup:
         UnLock(lock);
     MyFreeVecPooled(newdrawer, base);
     MyFreeVecPooled(newfile, base);
+    MyFreeVecPooled(newpattern, base);
     return 0;
 }
 
@@ -92,29 +102,13 @@ static int HostFileRequest(struct ReqNode *node, struct TagItem *tags, struct As
     AxrtFileChooserHook choose = (AxrtFileChooserHook)GetTagData(AXRT_ASL_FILE_CHOOSER, 0, tags);
     struct IntFileReq *internal = (struct IntFileReq *)node->rn_IntReq;
     struct IntReq *common = &internal->ifr_IntReq;
-    const char *pattern = NULL;
     struct HostSelection selection = { internal, node->rn_Req, base };
     struct AxrtFileChooser request;
 
-    /* An ASL callback needs ASL events. A reject pattern or a binary accept
-       pattern with no equivalent text likewise stays with ASL. */
+    /* Event hooks need ASL's own window and way of listing the files. */
     if (!choose || common->ir_IntuiMsgFunc || internal->ifr_FilterFunc || internal->ifr_HookFunc ||
-        internal->ifr_RejectPattern || (internal->ifr_Flags2 & FRF_FILTERDRAWERS))
+        (internal->ifr_Flags2 & FRF_FILTERDRAWERS))
         return -1;
-
-    if (internal->ifr_AcceptPattern)
-    {
-        CONST_STRPTR accept = (CONST_STRPTR)GetTagData(ASLFR_AcceptPattern, 0, tags);
-        char compiled[515];
-
-        if (!accept || !internal->ifr_Pattern || strlen(internal->ifr_Pattern) > 255 ||
-            ParsePatternNoCase(internal->ifr_Pattern, compiled, sizeof(compiled)) < 0 ||
-            strcmp(compiled, accept))
-            return -1;
-        pattern = internal->ifr_Pattern;
-    }
-    else if (internal->ifr_Flags1 & FRF_DOPATTERNS)
-        pattern = internal->ifr_Pattern;
 
     request = (struct AxrtFileChooser){
         common->ir_Window,
@@ -123,7 +117,10 @@ static int HostFileRequest(struct ReqNode *node, struct TagItem *tags, struct As
         common->ir_NegativeText,
         internal->ifr_Drawer,
         internal->ifr_File,
-        pattern,
+        (internal->ifr_Flags1 & FRF_DOPATTERNS) ? internal->ifr_Pattern : NULL,
+        (const char *)internal->ifr_AcceptPattern,
+        (const char *)internal->ifr_RejectPattern,
+        GetTagData(AXRT_ASL_FILE_CAPACITY, 256, tags),
         internal->ifr_Flags1, internal->ifr_Flags2,
         PublishHostSelection, &selection
     };
