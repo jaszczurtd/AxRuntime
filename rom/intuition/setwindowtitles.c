@@ -3,6 +3,7 @@
     Copyright (C) 2001-2003, The MorphOS Development Team. All Rights Reserved.
 */
 
+#include <stdio.h>
 #include <proto/layers.h>
 #include "intuition_intern.h"
 #include "inputhandler_actions.h"
@@ -12,7 +13,36 @@
 #   include "renderwindowframe.h"
 #endif
 
-#include <string.h>
+/* A decorator (including the active theme) reads Window->Title. Keep its
+   size string alive with the window and preserve the latest requested title. */
+void int_SetOutlineSize(struct Window *w, UWORD width, UWORD height, struct IntuitionBase *IntuitionBase)
+{
+    struct IntWindow *iw = IW(w);
+    if (!iw->ShowResizeSize)
+        return;
+
+    LOCKGADGET(IntuitionBase)
+    if (width)
+    {
+        if (w->Title != iw->OutlineTitle)
+            iw->RegularTitle = w->Title;
+        snprintf(iw->OutlineTitle, sizeof(iw->OutlineTitle), "(%u x %u)", (unsigned)width, (unsigned)height);
+        w->Title = iw->OutlineTitle;
+    }
+    else if (w->Title == iw->OutlineTitle)
+    {
+        w->Title = iw->RegularTitle;
+        iw->RegularTitle = NULL;
+    }
+    else
+    {
+        UNLOCKGADGET(IntuitionBase)
+        return;
+    }
+    UNLOCKGADGET(IntuitionBase)
+    int_RefreshWindowFrame(w, REFRESHGAD_TOPBORDER, 0, DOUBLEBUFFER, IntuitionBase);
+    SetXWindowTitle(w, IntuitionBase);
+}
 
 struct SetWindowTitlesActionMsg
 {
@@ -104,10 +134,22 @@ static VOID int_setwindowtitles(struct SetWindowTitlesActionMsg *msg,
     }
     else
     {
-        /* FIXME: Should we be strdup()ing this? */
-        window->Title = (UBYTE *)windowTitle;
-        if (windowTitle)
-        if (strncmp(windowTitle,IW(window)->titlebuffer,TITLEBUFFERLEN) == 0) change = FALSE;
+        struct IntWindow *iw = IW(window);
+        if (iw->ShowResizeSize)
+        {
+            LOCKGADGET(IntuitionBase)
+            if (window->Title == iw->OutlineTitle)
+            {
+                iw->RegularTitle = (STRPTR)windowTitle;
+                change = FALSE;
+            }
+            else
+                window->Title = (STRPTR)windowTitle;
+            UNLOCKGADGET(IntuitionBase)
+        }
+        else
+            window->Title = (STRPTR)windowTitle;
+
     }
 
     if (change)
