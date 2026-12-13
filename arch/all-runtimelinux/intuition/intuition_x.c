@@ -187,14 +187,42 @@ static struct Window *FindWindow(struct IntuitionBase *IntuitionBase, Window xwi
 
 /****************************************************************************************/
 
+/* A later FROMX11_WINDOWPOSSIZE of the same X window in the list */
+static BOOL LaterPosSize(struct List *list, Window xwindow)
+{
+    struct FromX11Msg *msg;
+
+    ForeachNode(list, msg)
+        if (msg->type == FROMX11_WINDOWPOSSIZE && msg->xwindow == xwindow)
+            return TRUE;
+    return FALSE;
+}
+
 VOID HandleFromX11(struct IntuitionBase *IntuitionBase)
 {
     struct MsgPort *port = ((struct intuixchng *)GetPrivIBase(IntuitionBase)->intuixchng)->intuition_port;
     struct FromX11Msg *msg;
+    struct List batch;
 
+    /* A window manager resizes a window up to some 25 times a second while
+       the user drags its border, and every step costs a redraw of the frame
+       here. Steps that pile up behind a busy input.device delayed the
+       window more and more, and starved the program drawing in it (all X
+       calls share one lock). Only the last position and size of a window
+       matter: take what the port holds and skip the older ones. */
+    NEWLIST(&batch);
     while ((msg = (struct FromX11Msg *)GetMsg(port)))
+        AddTail(&batch, (struct Node *)msg);
+
+    while ((msg = (struct FromX11Msg *)RemHead(&batch)))
     {
         struct Window *win = FindWindow(IntuitionBase, msg->xwindow);
+
+        if (msg->type == FROMX11_WINDOWPOSSIZE && LaterPosSize(&batch, msg->xwindow))
+        {
+            FreeMem(msg, sizeof(struct FromX11Msg));
+            continue;
+        }
 
         switch(msg->type)
         {
@@ -878,8 +906,11 @@ struct Layer *WhichLayer_X11(struct Layer_Info *li, LONG x, LONG y, struct Intui
     return l;
 }
 
+/* background: the pixel of the window background, for the strip a resize
+   adds (NOTY_WINBACKGROUND); NULL for a window that keeps its size */
 static void int_completewindowopening(Window xw, struct BitMap *bm, WORD width, WORD height,
-        struct BitMap **windowBitMap, struct Layer_Info **layerInfo, struct IntuitionBase *IntuitionBase)
+        struct BitMap **windowBitMap, struct Layer_Info **layerInfo, const unsigned long *background,
+        struct IntuitionBase *IntuitionBase)
 {
     struct MsgPort *port;
     struct intuixchng *intuixchng = (struct intuixchng *)GetPrivIBase(IntuitionBase)->intuixchng;
@@ -896,6 +927,27 @@ static void int_completewindowopening(Window xw, struct BitMap *bm, WORD width, 
         };
         (*windowBitMap) = AllocBitMap(width, height, bm->Depth,
                 BMF_CHECKVALUE, (struct BitMap *)xwindowtags);
+    }
+
+    /* The bitmap registered the window with the x11 task (NOTY_WINCREATE);
+       tell it the background and the size before the first ConfigureNotify */
+    if (background)
+    {
+        port = CreateMsgPort();
+        struct notify_msg msg;
+
+        memset(&msg, 0, sizeof(msg));
+        msg.notify_type = NOTY_WINBACKGROUND;
+        msg.xdisplay = intuixchng->xdisplay;
+        msg.xwindow = xw;
+        msg.width = width;
+        msg.height = height;
+        msg.background = *background;
+        msg.execmsg.mn_ReplyPort = port;
+        PutMsg(intuixchng->x11task_notify_port, &msg.execmsg);
+        WaitPort(msg.execmsg.mn_ReplyPort);
+        GetMsg(msg.execmsg.mn_ReplyPort);
+        DeleteMsgPort(port);
     }
 
     /*
@@ -961,7 +1013,7 @@ VOID OpenScreenBarXWindow(struct BitMap *screenBitmap, struct BitMap **barBitMap
     Atom value = atoms[ATOM__NET_WM_WINDOW_TYPE_DESKTOP];
     XChangeProperty(xd, xw, atoms[ATOM__NET_WM_WINDOW_TYPE], XA_ATOM, 32, PropModeReplace, (unsigned char *) &value, 1);
 
-    int_completewindowopening(xw, screenBitmap, width, height, barBitMap, layerInfo, IntuitionBase);
+    int_completewindowopening(xw, screenBitmap, width, height, barBitMap, layerInfo, NULL, IntuitionBase);
 }
 
 /* Window title for the window manager and the panel: WM_NAME as a STRING
@@ -1035,12 +1087,31 @@ static BOOL HasDragGadget(struct Gadget *gad)
     return FALSE;
 }
 
+/* The X pixel of the background pen of a screen */
+static unsigned long WindowBackgroundPixel(Display *xd, int xs, struct Screen *scr, struct GfxBase *GfxBase)
+{
+    ULONG rgb[3];
+    XColor colour;
+
+    if (!scr->ViewPort.ColorMap)
+        return WhitePixel(xd, xs);
+    GetRGB32(scr->ViewPort.ColorMap, GetPrivScreen(scr)->Pens[BACKGROUNDPEN], 1, rgb);
+    colour.red = rgb[0] >> 16;
+    colour.green = rgb[1] >> 16;
+    colour.blue = rgb[2] >> 16;
+    colour.flags = DoRed | DoGreen | DoBlue;
+    if (!XAllocColor(xd, DefaultColormap(xd, xs), &colour))
+        return WhitePixel(xd, xs);
+    return colour.pixel;
+}
+
 VOID OpenXWindow(struct Window *win, struct Gadget *gadgets, struct BitMap **windowBitMap,
         struct Layer_Info **layerInfo, struct IntuitionBase *IntuitionBase, struct GfxBase *GfxBase,
         struct LayersBase * LayersBase)
 {
     Display *xd;
     Window xw;
+    unsigned long background;
     int xs;
     XSizeHints *hints;
     XClassHint *classhint;
@@ -1053,6 +1124,20 @@ VOID OpenXWindow(struct Window *win, struct Gadget *gadgets, struct BitMap **win
     xs = DefaultScreen(xd);
     xw = XCreateSimpleWindow(xd, RootWindow(xd, xs), win->LeftEdge, win->TopEdge, win->Width, win->Height, 0,
                             BlackPixel(xd, xs), WhitePixel(xd, xs));
+
+    /* While the window manager resizes the window, the server keeps its
+       pixels in place and paints a new strip in the background colour of the
+       screen, until Intuition draws the window at the new size. With the
+       default ForgetGravity and a white background each step of a resize
+       turned the whole window white until the copy from the pixmap. */
+    background = WindowBackgroundPixel(xd, xs, win->WScreen, GfxBase);
+    {
+        XSetWindowAttributes attr;
+
+        attr.bit_gravity = NorthWestGravity;
+        attr.background_pixel = background;
+        XChangeWindowAttributes(xd, xw, CWBitGravity | CWBackPixel, &attr);
+    }
     storewindowtitle(xd, xw, win->Title);
     if (application_icon)
         XChangeProperty(xd, xw, atoms[ATOM__NET_WM_ICON], XA_CARDINAL, 32, PropModeReplace,
@@ -1181,7 +1266,8 @@ VOID OpenXWindow(struct Window *win, struct Gadget *gadgets, struct BitMap **win
         XChangeProperty(xd, xw, atoms[ATOM__AXRT_WINDOW], XA_CARDINAL, 32, PropModeReplace, (unsigned char *) data, 3);
     }
 
-    int_completewindowopening(xw, win->WScreen->RastPort.BitMap, win->Width, win->Height, windowBitMap, layerInfo, IntuitionBase);
+    int_completewindowopening(xw, win->WScreen->RastPort.BitMap, win->Width, win->Height, windowBitMap, layerInfo,
+            &background, IntuitionBase);
 
     IW(win)->XWindow = xw;
 
