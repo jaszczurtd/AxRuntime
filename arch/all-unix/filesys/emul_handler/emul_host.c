@@ -26,6 +26,7 @@
 #include <aros/debug.h>
 #include <aros/symbolsets.h>
 #include <dos/dosasl.h>
+#include <dos/hostnames.h>
 #include <hidd/unixio.h>
 #include <utility/date.h>
 #include <proto/dos.h>
@@ -1339,9 +1340,19 @@ LONG DoExamineEntry(struct emulbase *emulbase, struct filehandle *fh, char *Entr
             } else
                 last = fh->volumename;
 
+            /* AxRT: a ':' of the host name is U+F03A (<dos/hostnames.h>) */
             ead->ed_Name=next;
             for(;;)
             {
+                if(*last == ':')
+                {
+                    if(next + HOSTNAME_COLON_SIZE > end)
+                        EXAMINE_RETURN(ERROR_BUFFER_OVERFLOW);
+                    CopyMem(HOSTNAME_COLON_UTF8, next, HOSTNAME_COLON_SIZE);
+                    next += HOSTNAME_COLON_SIZE;
+                    last++;
+                    continue;
+                }
                 if(next>=end)
                     EXAMINE_RETURN(ERROR_BUFFER_OVERFLOW);
                 if(!(*next++=*last++))
@@ -1483,17 +1494,21 @@ examine:
 
     DEXAM(bug("[emul] DirentryType %d\n", FIB->fib_DirEntryType));
 
-    /* fast copying of the filename */
+    /* fast copying of the filename, its ':' as U+F03A (<dos/hostnames.h>):
+       the first 107 bytes as AROS programs read the name */
     src  = dir->d_name;
     dest = &FIB->fib_FileName[1];
 
-    for (i =0; i<MAXFILENAMELENGTH-1;i++)
+    for (i = 0; i < MAXFILENAMELENGTH - 1 && *src; src++)
     {
-        if(! (*dest++=*src++) )
-        {
-            break;
-        }
+        const char *add = *src == ':' ? HOSTNAME_COLON_UTF8 : src;
+        int n = *src == ':' ? HOSTNAME_COLON_SIZE : 1;
+
+        while (n-- && i < MAXFILENAMELENGTH - 1)
+            dest[i++] = *add++;
     }
+    if (i < MAXFILENAMELENGTH - 1)
+        dest[i] = 0;
     FIB->fib_FileName[0] = i;
 
     return 0;
@@ -1560,9 +1575,16 @@ LONG DoExamineAll(struct emulbase *emulbase, struct filehandle *fh, struct ExAll
 
         DEXAM(bug("[emul] Found entry %s\n", dir->d_name));
 
-        if (eac->eac_MatchString && !MatchPatternNoCase(eac->eac_MatchString, dir->d_name)) {
-            DEXAM(bug("[emul] Entry does not match, skipping\n"));
-            continue;
+        if (eac->eac_MatchString)
+        {
+            /* the pattern is AROS text: each ':' of the host name as U+F03A */
+            char amiga[255 * HOSTNAME_COLON_SIZE + 1];
+
+            HostNameToAmiga(amiga, sizeof(amiga), dir->d_name);
+            if (!MatchPatternNoCase(eac->eac_MatchString, amiga)) {
+                DEXAM(bug("[emul] Entry does not match, skipping\n"));
+                continue;
+            }
         }
 
         error = DoExamineEntry(emulbase, fh, dir->d_name, ead, end-(STRPTR)ead, type);
@@ -1625,11 +1647,14 @@ BOOL GetRamDir(struct emulbase *emulbase, char *dir, ULONG len)
 #endif
 
 /*
- * A FileInfoBlock holds 107 characters of a name (MAXFILENAMELENGTH - 1),
- * names of the host are up to 255 bytes, and programs give back the name
- * they got from it. A component of the path (from offset from on) of exactly
- * that length that is not on the host becomes the longer entry of its
- * directory that starts with it, the first in the order of the directory.
+ * A FileInfoBlock holds 107 bytes of a name (MAXFILENAMELENGTH - 1), names
+ * of the host are up to 255 bytes, and programs give back the name they got
+ * from it. A component of the path (from offset from on) of exactly that
+ * length as AROS reads it (each ':' as U+F03A, <dos/hostnames.h>) that is
+ * not on the host becomes the longer entry of its directory that starts
+ * with it, the first in the order of the directory. The path is that of the
+ * host, where makefilename() has turned each whole U+F03A back into ':'; a
+ * U+F03A cut at the end of the 107 bytes stays as its first bytes.
  * NULL: the path stays; else a new path from the mempool.
  */
 char *DoLongNames(struct emulbase *emulbase, char *path, int from)
@@ -1640,8 +1665,8 @@ char *DoLongNames(struct emulbase *emulbase, char *path, int from)
 
     while (*comp)
     {
-        int len, res;
-        char keep;
+        int res, amigalen;
+        char keep, cut[MAXFILENAMELENGTH];
 
         while (*comp == '/')
             comp++;
@@ -1649,13 +1674,17 @@ char *DoLongNames(struct emulbase *emulbase, char *path, int from)
             break;
         for (end = comp; *end && *end != '/'; end++)
             ;
-        len = end - comp;
+        keep = *end;
+        *end = 0;
+        amigalen = HostNameAmigaLength(comp);
+        *end = keep;
 
         /* a whole name after a '/' (from may lie inside a name) */
-        if (len == MAXFILENAMELENGTH - 1 && comp > cur && comp[-1] == '/')
+        if (amigalen == MAXFILENAMELENGTH - 1 && comp > cur && comp[-1] == '/')
         {
             keep = *end;
             *end = 0;
+            HostNameToAmiga(cut, sizeof(cut), comp);
             HostLib_Lock();
             res = iface->lstat(cur, &st);
             AROS_HOST_BARRIER
@@ -1665,6 +1694,7 @@ char *DoLongNames(struct emulbase *emulbase, char *path, int from)
             if (res != 0)
             {
                 char found[256];   /* a name of the host: up to 255 bytes */
+                char amiga[255 * HOSTNAME_COLON_SIZE + 1];
                 struct dirent *de;
                 DIR *dir;
 
@@ -1677,7 +1707,8 @@ char *DoLongNames(struct emulbase *emulbase, char *path, int from)
                 while (dir && (de = iface->readdir(dir)))
                 {
                     AROS_HOST_BARRIER
-                    if (strlen(de->d_name) > (size_t)len && !strncmp(de->d_name, comp, len))
+                    if (HostNameToAmiga(amiga, sizeof(amiga), de->d_name) > (size_t)amigalen &&
+                        !strncmp(amiga, cut, amigalen))
                     {
                         strcpy(found, de->d_name);
                         break;
