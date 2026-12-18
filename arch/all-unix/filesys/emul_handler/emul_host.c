@@ -339,6 +339,26 @@ static void fixcase(struct emulbase *emulbase, char *pathname)
 
 #endif
 
+/*
+ * A new object (a file of MODE_NEWFILE, a directory, a link, the new name of
+ * a rename) gets the name asked for: the case of its directories is fixed,
+ * not its own. The host is case sensitive, so a name that differs from an
+ * existing one only in case is another object there; matching it would
+ * write over the existing file or merge two directories (a copy of a Linux
+ * tree with Makefile and makefile in one directory).
+ */
+static void fixcase_parent(struct emulbase *emulbase, char *pathname)
+{
+    char *leaf = strrchr(pathname, '/');
+
+    if (leaf && leaf > pathname)
+    {
+        *leaf = '\0';
+        fixcase(emulbase, pathname);
+        *leaf = '/';
+    }
+}
+
 /*-------------------------------------------------------------------------------------------*/
 
 static int inline nocase_lstat(struct emulbase *emulbase, char *file_name, struct stat *st)
@@ -371,7 +391,7 @@ static inline int nocase_mkdir(struct emulbase *emulbase, char *pathname, mode_t
 {
     int ret;
 
-    fixcase(emulbase, pathname);
+    fixcase_parent(emulbase, pathname);
     ret = emulbase->pdata.SysIFace->mkdir(pathname, mode);
     AROS_HOST_BARRIER
 
@@ -398,7 +418,7 @@ static inline int nocase_link(struct emulbase *emulbase, char *oldpath, char *ne
     int ret;
 
     fixcase(emulbase, oldpath);
-    fixcase(emulbase, newpath);
+    fixcase_parent(emulbase, newpath);
 
     ret = emulbase->pdata.SysIFace->link(oldpath, newpath);
     AROS_HOST_BARRIER
@@ -411,7 +431,7 @@ static inline int nocase_link(struct emulbase *emulbase, char *oldpath, char *ne
 static inline int nocase_symlink(struct emulbase *emulbase, char *oldpath, char *newpath)
 {
     fixcase(emulbase, oldpath);
-    fixcase(emulbase, newpath);
+    fixcase_parent(emulbase, newpath);
 
     return emulbase->pdata.SysIFace->symlink(oldpath, newpath);
 }
@@ -429,7 +449,7 @@ static inline int nocase_rename(struct emulbase *emulbase, char *oldpath, char *
     
     fixcase(emulbase, oldpath);
     if (!changecap)
-        fixcase(emulbase, newpath);
+        fixcase_parent(emulbase, newpath);
 
     /* AmigaDOS Rename does not allow overwriting */
     ret = emulbase->pdata.SysIFace->lstat(newpath, &st);
@@ -494,7 +514,15 @@ LONG DoOpen(struct emulbase *emulbase, struct filehandle *fh, LONG access, LONG 
 
     HostLib_Lock();
 
-    r = nocase_lstat(emulbase, fh->hostname, &st);
+    if (mode == MODE_NEWFILE)
+    {
+        /* A new file has the name asked for (fixcase_parent()) */
+        fixcase_parent(emulbase, fh->hostname);
+        r = emulbase->pdata.SysIFace->lstat(fh->hostname, &st);
+        AROS_HOST_BARRIER
+    }
+    else
+        r = nocase_lstat(emulbase, fh->hostname, &st);
     /* File name case is already adjusted here, so after this we can call UNIX functions directly */
 
     if (r == -1)
